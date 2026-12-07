@@ -7,6 +7,7 @@ import type {
   FileSearchQuery,
   FileSearchResult,
   FilesAPI,
+  TextFileReadResult,
 } from '@openchamber/ui/lib/api/types';
 import { opencodeClient } from '@openchamber/ui/lib/opencode/client';
 import {
@@ -14,6 +15,7 @@ import {
   parseFilesystemErrorReason,
   type FilesystemErrorReason,
 } from '@openchamber/ui/lib/api/files-errors';
+import { parseFileTextEncoding } from '@openchamber/ui/lib/api/files-api';
 import { runtimeFetch } from '@openchamber/ui/lib/runtime-fetch';
 import { spaceIdOfDirectory, spaceRootDirectory } from '@openchamber/ui/lib/spaces/space-route';
 import { shareFileFromNativeApp } from '@openchamber/ui/lib/nativeFileShare';
@@ -25,7 +27,7 @@ type SearchFiles = typeof opencodeClient.searchFiles;
 interface WebFilesAPIOptions {
   urls?: unknown;
   getDirectory?: () => string | undefined;
-  /** File search; defaults to OpenCode's `file.find` through the shared client. */
+
   searchFiles?: SearchFiles;
 }
 
@@ -51,6 +53,8 @@ type WebFileMutationResponse = {
   error?: string;
   reason?: FilesystemErrorReason;
   maxBytes?: number;
+  character?: unknown;
+  encoding?: unknown;
 };
 
 const toDirectoryListResult = (fallbackDirectory: string, payload: WebDirectoryListResponse): DirectoryListResult => {
@@ -75,11 +79,7 @@ const toDirectoryListResult = (fallbackDirectory: string, payload: WebDirectoryL
   };
 };
 
-/**
- * The directory a request names: the caller's, else the folder open in the app. A path inside an
- * isolated space is served by that space only, so a request for one names the space when the open
- * folder is elsewhere: a draft waiting for a space shows the space's files from the project's.
- */
+
 const directoryHeaders = (getDirectory?: () => string | undefined, override?: string, path?: string): Record<string, string> | undefined => {
   const current = getDirectory?.();
   const pathSpace = spaceIdOfDirectory(path);
@@ -178,8 +178,8 @@ export const createWebFilesAPI = ({ getDirectory, searchFiles = defaultSearchFil
       }));
     }
 
-    // file.find answers file search on OpenCode 2.x; /api/find/file has no
-    // route there and falls through the generic proxy to a 404.
+
+
     const hits = await searchFiles(payload.query, {
       directory,
       limit: typeof payload.maxResults === 'number' && Number.isFinite(payload.maxResults)
@@ -289,7 +289,7 @@ export const createWebFilesAPI = ({ getDirectory, searchFiles = defaultSearchFil
     };
   },
 
-  async readFile(path: string, options): Promise<{ content: string; path: string }> {
+  async readFile(path: string, options): Promise<TextFileReadResult> {
     const target = normalizePath(path);
     const params = new URLSearchParams({ path: target });
     if (options?.allowOutsideWorkspace) {
@@ -314,20 +314,25 @@ export const createWebFilesAPI = ({ getDirectory, searchFiles = defaultSearchFil
     }
 
     const content = await response.text();
-    return { content, path: target };
+    return { content, path: target, encoding: parseFileTextEncoding(response.headers.get('x-file-encoding')) };
   },
 
-  async writeFile(path: string, content: string): Promise<{ success: boolean; path: string }> {
+  async writeFile(path: string, content: string, options): Promise<{ success: boolean; path: string }> {
     const target = normalizePath(path);
     const response = await runtimeFetch('/api/fs/write', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...directoryHeaders(getDirectory, undefined, target) },
-      body: JSON.stringify({ path: target, content }),
+      body: JSON.stringify({ path: target, content, encoding: options?.encoding }),
     });
 
     if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: response.statusText }));
-      throw new Error((error as { error?: string }).error || 'Failed to write file');
+      const error = await response.json().catch(() => ({ error: response.statusText })) as WebFileMutationResponse;
+      throw new FilesystemError(error.error || 'Failed to write file', {
+        reason: parseFilesystemErrorReason(error.reason),
+        status: response.status,
+        character: typeof error.character === 'string' ? error.character : undefined,
+        encoding: typeof error.encoding === 'string' ? parseFileTextEncoding(error.encoding) : undefined,
+      });
     }
 
     const result = await response.json().catch(() => ({}));
@@ -335,6 +340,30 @@ export const createWebFilesAPI = ({ getDirectory, searchFiles = defaultSearchFil
       success: Boolean((result as { success?: boolean }).success),
       path: typeof (result as { path?: string }).path === 'string' ? normalizePath((result as { path: string }).path) : target,
     };
+  },
+
+  async createFile(path: string): Promise<{ success: boolean; path: string }> {
+    const target = normalizePath(path);
+    const response = await runtimeFetch('/api/fs/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...directoryHeaders(getDirectory, undefined, target) },
+      body: JSON.stringify({ path: target }),
+    });
+
+    if (response.status === 404 || response.status === 405) {
+      throw new FilesystemError('This server cannot create files safely', { reason: 'unsupported', status: response.status });
+    }
+    const result: WebFileMutationResponse | null = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new FilesystemError(result?.error || 'Failed to create file', {
+        reason: parseFilesystemErrorReason(result?.reason),
+        status: response.status,
+      });
+    }
+    if (result?.success !== true) {
+      throw new FilesystemError('This server cannot create files safely', { reason: 'unsupported', status: response.status });
+    }
+    return { success: true, path: result.path ? normalizePath(result.path) : target };
   },
 
   async uploadFile(path: string, file: Blob, options): Promise<{ success: boolean; path: string }> {

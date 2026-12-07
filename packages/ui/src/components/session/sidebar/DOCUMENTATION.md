@@ -3,10 +3,6 @@
 Sidebar code is organized by the business object it owns. Shared contracts are
 kept at this root in `types.ts` and `utils.tsx`.
 
-Pages includes the Flow task board on desktop/web while Workflows is enabled.
-It shares the main-surface lifecycle, and its Lucide mark uses the page icon's
-component option. Board state is owned by [`components/flow`](../../flow/DOCUMENTATION.md).
-
 - `shell/` owns sidebar chrome, navigation, search, confirmations, and switcher effects.
 - `list/` owns global-first session collection, directory bootstrap demand,
   layout-owned synchronization, authoritative cleanup, and nearby-session prefetch.
@@ -45,9 +41,12 @@ changed, and shows the matching excerpt under the title.
 The search covers the global active and archived cache, which does not
 bootstrap directories or load transcripts. `resolveSidebarSearchScope` admits a
 conversation by its directory: any known directory, and any folder under a
-project or one of its worktrees. VS Code keeps to its workspace directories and
-sends them with the content request; with none known the hook stays disabled,
-so an empty directory list cannot become a request for every directory.
+project or one of its worktrees. Known directory keys and candidate paths use
+the same path normalization, including raw Windows managed-chat directories.
+VS Code keeps to its exact workspace directories for metadata search, and
+`useConversationSearch` marks message search unsupported there before any
+request; with no directory known the hook stays disabled, so an empty directory
+list cannot become a request for every directory.
 The search text and its scope are plain state of the sidebar (and of the
 phone's sheet for its own field); nothing is stored. Excerpts and other message
 matches open through `openSessionLink`, so opening an archived match does not
@@ -117,6 +116,16 @@ Search admits a chat by its folder, and a folder is known as a chat only after
 the server names the chats root, which can arrive after the session list. The
 admitted directories depend on that root, so chats join a search when it lands
 instead of staying out until the session list next changes.
+
+### Why known directory keys are normalized inside the scope
+
+Callers hand the scope directories as they got them; a managed chat's folder
+comes as OpenCode reports it, with backslashes on Windows. The scope normalizes
+those keys itself, once per scope, rather than each caller. The normalization
+is a local admission check: it decides which conversations the sidebar search
+shows, and no request carries the normalized keys. A Windows chat missing from
+search results is filtered here.
+
 - `list/useSidebarGroupStatus.ts` subscribes to project and standalone Chats
   directories together. Chats uses the same `activity:chats` identity for status
   and row projection, including a Chats-only sidebar. An unresolved global list
@@ -195,11 +204,32 @@ from that bridge: it is shared by every session whose directory resolves to no
 configured root (non-git directories, `C:/`, subagent workspaces), so mapping it
 would file unrelated sessions under whichever project owns the id. This fallback
 changes display ownership, not the session's real directory used for routing.
-Records with no resolved owner have no guaranteed project group. VS Code keeps
+Records with no resolved owner have no guaranteed project group; a subsession
+among them still nests under a parent the sidebar shows
+(`keepKnownSessionsWithDescendants` in `list/sessionCollection.ts`), so an
+agent's worker whose worktree was removed stays under the agent. VS Code keeps
 exact workspace-directory scope and does not use the fallback. In work and
 the list by time use this same ownership resolver, on the phone too; rows keep
 the session's own directory while taking display ownership (project id,
 labels) from the index.
+
+### Why a nested repository's session has an ordinary project row
+
+A registered folder can contain several Git repositories. When a root session
+is in an external linked checkout of one of them, the folder lists the session
+under its own root. The nested repository's Git worktree list establishes that
+relationship. OpenCode's project ID alone would also match an unrelated clone.
+In work and title search use the same association; opening the row keeps the
+session's recorded directory. The checkout does not become a configured project
+or a manageable worktree of the containing folder. VS Code keeps its workspace
+scope.
+
+This is the one exception to "top-level sessions outside registered projects
+stay hidden" (maintainer decision 2026-11-24). A separate clone that shares the
+repository's OpenCode project ID stays hidden, because Git does not list it. A
+checkout whose folder trust the user declined stays hidden too: declining drops
+the association, as it keeps any other declined folder out of the lists. Other
+root sessions outside every registered project stay hidden as before.
 
 Web and desktop show the sections in the order the user arranged them: by
 default managed Chats, then Pinned and In work, then the projects or the list by
@@ -265,7 +295,11 @@ no Shift.
 
 - The drawer keeps its header (close, Add project, the display menu, More,
   New chat), the search field over the list, Reorder projects, the footer and
-  the dialogs a row opens (project edit, new worktree, worktree delete). The
+  the dialogs a row opens (project edit, new worktree, worktree delete). Pin
+  on a session or worktree row, once the user has a pin list of their own,
+  opens the Pin to sheet (`MobilePinToSheet`) with its New pin list dialog;
+  `SessionSidebar` mounts both in its `phone` branch, since nothing else on
+  the phone renders the request `requestPinTo` stores. The
   display menu holds Grouping (by project or by time, `sidebarGrouping`), the
   project sort while grouped by project, Show pinned section, Show In work,
   "Also show in work under projects", Detailed rows, "Name worktrees by
@@ -304,11 +338,12 @@ no Shift.
   always shown, since there is no hover to reveal it: in the slot of a
   one-line row, over the second line's first icon of a two-line row, in a
   thumb-sized target. The live state sits on the right before the time on
-  every row, and the marks before it come in the desktop's order (the goal,
-  the PR, the requests waiting on the user, the pin, the done hint). No row
+  every row, and the marks before it come in the desktop's order (the done
+  hint, the goal, the PR, the requests waiting on the user, the pin). No row
   shows a date, as on the
-  desktop: the list is ordered by recency; a turn's duration shows while it
-  runs and until it is read.
+  desktop: the list is ordered by recency, and the list by time heads its
+  days the desktop's way (see "Day headings in the list by time"); a turn's
+  duration shows while it runs and until it is read.
 - Detailed rows are on by default on the phone (store v12; a phone that was on
   the old List keeps two lines). Rows start near the edge, as the desktop's
   do: a two-line row's text 12px in, a one-line row's slot there and its text
@@ -341,7 +376,10 @@ no Shift.
 - Because the drawer's list is always mounted, it owns worktree discovery on
   the phone and the iPad (its `SessionSidebar` lists every project's
   worktrees and refreshes them on `worktree-changed` and `session-created`);
-  `MobileApp` no longer runs a discovery of its own.
+  `MobileApp` no longer runs a discovery of its own. It also re-lists every
+  project after the event stream reconnects or the app returns to the
+  foreground, because a worktree created while the stream was down sends its
+  only event into the gap.
 - Opening a new worktree from a project header leaves the active project as it
   is: the dialog takes the project as a prop, and a changed active project
   would make the list open that project's last session behind the dialog.
@@ -349,11 +387,21 @@ no Shift.
   history read costs mobile data, and its list never did.
 
 
+### Why reconnect re-listing belongs to the sidebar
+
+A worktree created while the phone was away sends its only `worktree-changed` event into the gap, and the event stream does not replay it. The list therefore forces the same full discovery it runs on mount after `event-stream-ready` and after a foreground return, rather than starting a second topology owner in the sync layer. The forced read bypasses the 30 second list cache; keeping one owner also keeps the loading and error status, the raw topology scope, and the unresolved-project retry in one place.
+
+A ready event that arrives while the page is hidden waits for the first visible return and is coalesced with it, so a quick return after a hidden reconnect still gets one fresh read (`hooks/worktreeTopologyRevalidation.ts`). A window focus that follows neither a hide nor a reconnect reads nothing; each new hide and return reads again, however soon after the last read. The full re-list keeps a checkout's client-tracked `pending` or `invalid` status, as the targeted refresh does, because Git's listing calls every registered checkout ready. Each project's read takes its own slot in the background network lane (`readProjectWorktrees`), so many projects never read at once. A project whose read fails keeps its previous worktrees, and its next read, whatever triggered it, bypasses the cache again (`createWorktreeDiscoveryForce`).
+
 ### Why project trees resolve lineage globally
 
-The shared project tree checks parent presence against the global active and archived cache plus the merged active session list. Child expansion uses the lifecycle-ordered global graph. A child whose parent is known renders only beneath that parent, even when its own directory belongs to another project or worktree. An archived parent or intermediate never allows an active descendant to become an independent root. Project buckets contain roots only, so children do not consume root pagination or make a child-only worktree expandable. Temporary `/btw` forks and archived children remain hidden. Workflow agents (`metadata.openchamber.kind === 'workflow-agent'`) stay in the tree but get no rows, and neither does what they started (`listedChildren`): one run can start a hundred, and the run's card and Workflows panel list them. Their pending requests and activity still count for the row above, so an expanded parent's badge scope includes them (`selectBlockingBadgeSessionScopes`). Selection still uses each session's own directory. VS Code applies the same rule after its exact workspace filter.
+The shared project tree checks parent presence against the global active and archived cache plus the merged active session list. Child expansion uses the lifecycle-ordered global graph. A child whose parent is known renders only beneath that parent, even when its own directory belongs to another project or worktree. An archived parent or intermediate never allows an active descendant to become an independent root. Project buckets contain roots only, so children do not consume root pagination or make a child-only worktree expandable. Temporary `/btw` forks and archived children remain hidden. Workflow agents (`metadata.openchamber.kind === 'workflow-agent'`) stay in the tree but get no rows, and neither does what they started (`listedChildren`): one run can start a hundred, and the run's card and Workflows panel list them. Their pending requests and activity still count for the row above, so an expanded parent's badge scope includes them (`selectBlockingBadgeSessionScopes`). The display option `showSubagentSessions` (sidebar display menu, Settings → Sessions) withholds the same way: every session an agent spawned (`parentID`, `isSubagentSession`) loses its row, and a parent left with no listed children loses the expander, while reviews and promoted btw sessions keep their rows; under a hidden subagent its whole branch goes with it, folders and Pinned included. A row's badge covers its own session and every descendant without a row of its own (`collectRowBadgeNodes`), so a hidden subagent's permission or question shows on the nearest visible parent, expanded or not, on desktop and phone alike, and a listed child still reports its own. Clicking the badge opens the session that holds a request of that kind, in tree order: the row's own session first, then its descendants without a row (`findBlockingRequestTarget` reads the same stores the badge reads). It opens that session in its own directory, which for a worker in another worktree differs from the parent's, and brings the request (`revealRequest`) or the waiting page (`revealWaitingPage`) into view, as a request toast does. While multi-select is on, the badges stay plain marks and a click on them toggles the row. When the open session has no row of its own (a hidden subagent, or a child under a collapsed row), the nearest visible row above it takes the selected look, as a folded work does (`useShowsOpenHiddenSession`); the row's own unread mark and hover prefetch still go by its own session, and the phone's drawer scrolls to that row when it opens, ahead of the worktree header above it; the header stands in only while its group is folded (`apps/mobileSidebar/mobileCurrentRow.ts`). Selection still uses each session's own directory. VS Code applies the same rule after its exact workspace filter.
 
-Bucket-local lineage promoted cross-project subagents to independent rows and left their parent without an expansion control. The missing-parent fallback applies only while both active and archived sources lack the parent, and clears when either parent arrives. The project-section cache tracks each project's visible ancestors and descendants, including their order and record identity, so a lineage or same-ID semantic change rebuilds the affected trees without replacing unrelated project sections.
+Bucket-local lineage promoted cross-project subagents to independent rows and left their parent without an expansion control. The missing-parent fallback applies only while both active and archived sources lack the parent, and clears when either parent arrives. When children are windowed (`sync/DOCUMENTATION.md`, *Child sessions on demand*) the server's child index counts as a source too: a parent the window does not hold, such as an archived run whose workflow agents stay active, is still a parent while the index lists it, and until the list load has decided windowing and the index has loaded, a held child of an unknown parent is no root either (`nestedSessionIds` in `list/sessionCollection.ts`, `isChildPlacementPending`). That wait ends when the index read has used up its retries, so an index that stays unavailable gives such a child the missing-parent fallback instead of hiding it until the next list load. Before that, the agents of a run archived while another project was open showed as top-level rows, through every reload, because no list carries an archived child. The project-section cache tracks each project's visible ancestors and descendants, including their order and record identity, so a lineage or same-ID semantic change rebuilds the affected trees without replacing unrelated project sections.
+
+### Why hiding spawned sessions keeps them in the tree
+
+Hiding a session an agent spawned is a display option, not a change to the tree. `listedChildren` withholds the row, and the parent keeps the `children` it always had, so its pending badge and cost roll-up still cover the hidden runs. The badge leads to the hidden run: a click opens the subagent that waits. The parent's chat shows its subagents' permissions and questions only from its own directory and never shows their waiting pages, so a worker in another worktree, or a page a subagent waits on, could not be answered from there. The parent row's activity and timer are the parent's own turn, which runs while its subagents do. Dropping them from `childrenMap` instead would quietly change archive and delete cascades, export, Move to worktree, and the cost the parent reports. A spawned session whose parent is missing from the cache never becomes a root row while the option is off, in project groups and in Chats alike (`listedAsRoot`); with the option on it keeps the missing-parent fallback above.
 
 Both project display modes use `projects/CrossfadeZoneHeaders.tsx` for sticky
 zone headers. The live header keeps one portal host as it moves between its
@@ -380,7 +428,7 @@ bootstrap work. Selection and activity subscriptions stay session-scoped so a
 structural list update does not make every row observe unrelated streaming
 updates.
 
-Session-row permission and form badges read the relevant directory-store buckets and show only whether something waits, without a count: one form can hold many questions, and a number that does not drop as the user answers them reads as wrong. A collapsed row covers its own pending requests and those of the descendants it hides; an expanded row covers only its own. The lookup never bootstraps a directory, so an unbootstrapped directory's store holds only live requests; until that store completes a bootstrap, the row lookup also reads forms from the cross-directory index, which the host seed fills at load, so a question already waiting in a project this client never opened still shows after a reload. Mobile rows show the same icon-only badges from the cross-directory index (`apps/usePendingRequests.ts`). A page an agent shows that waits for the user's answer has no directory-store bucket, so the row lookup also reads it from the cross-directory index and shows it as a form.
+Session-row permission and form badges read the relevant directory-store buckets and show only whether something waits, without a count: one form can hold many questions, and a number that does not drop as the user answers them reads as wrong. A collapsed row covers its own pending requests and those of the descendants it hides; an expanded row covers its own and those of descendants without a row (hidden subagents, workflow agents). The lookup never bootstraps a directory, so an unbootstrapped directory's store holds only live requests; until that store completes a bootstrap, the row lookup also reads permissions and forms from the cross-directory index, which the host seed fills at load, so a request already waiting in a project this client never opened still shows after a reload. Once the store completes a bootstrap it answers alone for the sessions it listed then, so a request whose settlement fell into a stream gap clears when the reconnect recovery re-reads the store. Mobile rows show the same icon-only badges through the same lookup and scopes (`apps/usePendingRequests.ts` calls `selectBlockingBadgeSessionScopes` and `useSessionBlockingRequests`), so a phone row and a desktop row agree about one session. On the phone the row is itself a button, so the badge buttons sit beside it (after the row's button on a one-line row, over the end of the second line on a detailed one, which keeps an invisible copy to hold their room): a button inside a button is invalid and VoiceOver reads it as one control. Each badge button keeps its 12px glyph in the line, opting out of the 36px touch-layout button minimum, and takes a 36px-tall touch area from a pseudo-element, 8px past the glyph on each side; between two badges each area stops 3px past its glyph, so neither reaches the other's icon in the 6px gap of a detailed row. A tap opens the waiting session and closes the drawer; while the row's swipe actions are open, it closes them first, as a tap on the row does. A page an agent shows that waits for the user's answer has no directory-store bucket, so the row lookup also reads it from the cross-directory index and shows it as a form.
 
 A session row's menu and the header's session menus (a tab's, the title's)
 are one component, `sessions/SessionActionsMenuItems.tsx`; each surface
@@ -398,6 +446,173 @@ Manual rename inputs share `components/session/sessionRenameKeyboard.ts` with
 the header and mobile list. Enter explicitly submits the owning form on
 keydown; Escape cancels. IME composition keys keep their text-input behavior,
 and held Enter does not submit repeatedly.
+
+An archive or delete confirmation belongs to the row that opened it. A session can appear in multiple sections, so the session ID alone would open a dialog for each of its visible rows. The state lives in that row so the confirmation also goes away when the row disappears.
+
+## Sessions an agent runs for its own work
+
+An agent that calls `session.create` with `ownWork` starts a worker it runs
+itself (`packages/web/server/lib/openchamber-control/DOCUMENTATION.md`). The
+server marks it `metadata.openchamber.kind === 'operator-child'` with the
+caller's id as `parentID`, and `sessionParentID` projects that into
+`session.parentID`, as it does for workflow agents. Everything the tree reads
+from `parentID` follows: the worker renders under its agent wherever it lives
+(another worktree, another project), has no root row and no In work entry of
+its own, rolls its pending permissions and questions into the agent's row and,
+when it lives in the agent's folder, its chat (the chat's docks read that
+folder's store only), archives and restores with it, and leaves In work when the agent's work
+is done. It gets a row under the agent, unlike a workflow agent, because it is
+one session the user may want to open.
+
+- **No count on the agent's row.** A running worker keeps the agent's row
+  working through `parentID`, as a subagent does; the workers themselves sit
+  in the row's subtree. A separate running/finished counter was removed: its
+  spinner icon read as a reload button and repeated what the row already shows.
+  What says a row has workers under it is its chevron, drawn at rest on a
+  one-line row and on a detailed one (see "Why a detailed row's chevron shows
+  at rest").
+- **Take over.** Only the session's menu (Take over) or its worktree's menu
+  (Take over the agent's sessions, for every worker living in that worktree)
+  hands a worker to the user. Opening it or writing in it changes nothing.
+   Its chat stays read-only until that handoff, including when prompting
+   subagents is enabled, and the banner says another agent runs it and points to Take over
+  (`ComposerSlot`).
+  Taking over drops the link (`withSessionMetadata` re-derives `parentID` on
+  every metadata change, so the row moves at once), removes the session's
+  rules that deny the `question` and `openchamber_secret` tools, and opens it
+  in In work.
+- **Done while workers run.** Every Done the user starts (the row, its menu,
+  the header, the composer's Mark done, a worktree's or space's Done, bulk
+  Mark done, a run lane, the palette, the overview, the phone) first asks
+  `settleRunningOperatorChildren` about the sessions it closes. With a worker
+  under them still running, one question opens (`OperatorChildrenDoneDialog`,
+  mounted by `GlobalQuestionDialogs` in every app root): stop them, or let
+  them finish. Stop interrupts each running worker and whatever runs under
+  it; closing the dialog cancels the Done. Archive on Done keeps its own guard
+  after that: a worker still running in the worktree keeps it.
+
+### Leads
+
+A lead (`metadata.openchamber.lead`, `lib/sessionLead.ts`, server side in
+`packages/web/server/lib/session-lead/`) is a session the user marked to run
+a direction through its own workers. Its one mark is its face, one of 24 bots
+(`lead-bot-*`, `lib/leadAvatar.ts`, drawn by `LeadAvatarIcon`) in a color, in
+the one-line row's chevron slot, the way the worktree icon
+sits in a group header: the title starts where every row's title starts, and
+with workers under it the mark gives way to the chevron on hover or focus
+(`SessionLeadSlot`); on touch the mark stays and a tap on it still toggles.
+Two-line rows show the mark on the first line right before the title
+(`titleMark` of `SessionTimelineRowBody`), as the session tab does, and moves
+the title's hover mask in by its width (`--oc-actions-inset`). The
+phone's row (`MobileSessionRow`) puts it right before the title too, in its
+one-line and detailed layouts alike. A worktree's or space's work row with a
+lead in it shows that lead's face right before its title the same way, keeping
+the worktree icon in its slot, because a folded work row hides the lead's own
+row; a click on the work row opens the lead, and the row's menu has the
+lead's Appearance.
+The row's states are any session's: no count of workers. The face's color
+is the lead's identity, never a state: the row's state marks (running,
+unread, waiting on you, failed) keep their own slots and colors and never
+tint the face, and a face color never stands in for one. The generic `lead`
+icon stays where no particular lead is meant: New lead, the Make lead toggle,
+Hand to a lead's own trigger, the digest track waiting on its lead.
+
+- Without a pick the face is derived from `lead.at`, the time of the mark
+  (`derivedLeadAvatar`): the same lead shows the same face on every client,
+  with no write.
+- `lead.avatar = { icon, color }` is stored only when the user picks in
+  Appearance, always whole. `color` is `none` for the muted default; a
+  missing color also reads as none. A stored bot this build does not know
+  falls back to the derived bot and keeps the stored color.
+- A color is a theme token stored by key, or a hex the user chose by hand;
+  random colors are theme tokens only. The keys are `keyword`, `string`,
+  `number`, `function`, `type` (`LEAD_COLOR_KEYS`), painted as
+  `var(--syntax-<key>)`; a hex paints as itself and does not follow the theme.
+  Any other stored value falls back to the derived key. `variable` stays out:
+  most themes draw it close to the foreground.
+- Turning a lead back into an ordinary session drops `lead` whole, so making
+  it a lead again starts from a new mark time and a new face.
+
+Appearance in a lead's session menu (desktop, header tab, phone) opens the
+picker (`components/session/LeadAppearance.tsx`): the project Appearance color
+field with the theme colors as its presets (none, the five swatches, a custom
+color), a grid of the 24 bots and Shuffle. Its hex field is always shown
+there, so picking a custom color does not change the popover's height. On
+desktop it is a popover beside the session it edits (`leadAppearanceRequest.ts`):
+at the inline end of the session's sidebar row, or under its header tab,
+whichever is nearer the click (the menu item, for a keyboard pick). The anchor
+is the element, so the popover follows it. With neither on screen it opens at
+the click's coordinates, or below the menu item for a keyboard pick. The
+positioner's collision handling keeps it on screen. The
+focus-out of the menu handing focus back to its row is the one focus-out that
+keeps it open; after that, focus leaving it closes it, and closing returns
+focus to that row or tab. On touch it is a bottom sheet. One host serves both,
+mounted in `MainLayout` and in the phone sidebar, and it closes when the
+runtime changes.
+
+A pick saves through the server's `lead.avatar` action
+(`packages/web/server/lib/session-lead/`), with the `lead.at` the user saw.
+While writes for a lead are in flight, its newest pick shows over the stored
+face (`sync/lead-avatar-picks.ts`, scoped to the runtime instance). Writes for
+one lead run one at a time, and a pick made meanwhile replaces any pick still
+waiting, so only the newest is sent. When the last write succeeds the stored
+face takes over; when it fails the overlay goes and an error toast shows. Hand
+to a lead lists each lead with its face. VS Code shows faces but has no
+Appearance item, as it has no lead start points.
+
+A lead starts from
+New lead (a draft with its own welcome heading): in the project menu, and in
+the menu of the project's "+" (right click on desktop, long press on the
+phone; a plain click or tap still opens an ordinary draft), and the `new_lead`
+shortcut (⇧⌥⌘L) and palette command, which on an open draft switch it between
+session and lead and keep what was typed. The session menu
+makes an existing session a lead and turns it back. Hand to a lead in the session menu (a submenu of the project's leads on desktop, one item per lead on the phone) gives an ordinary top-level session to a lead as its own `ownWork` child; the server does the hand-over (`lead.handover`). VS Code
+has neither start, because its agent has no `openchamber` tool, but shows
+existing leads.
+The digest popover above a lead's chat draws each track's state with these
+rows' marks (`SessionActivityIndicator`, `PendingRequestBadges`, the failed and
+finished icons; `components/chat/column/LeadTrackRow.tsx`), so a change to a
+mark here changes it there.
+
+### Why the face is derived from the mark's time and not stored at creation
+
+Leads already exist, and agents create leads through the server without the
+UI, so a face written at creation would need a migration and a write on every
+create path. Hashing `lead.at`, which every lead already has, gives existing
+and agent-created leads a face with no write, and every client computes the
+same one; a write happens only when the user picks.
+
+### Why the colors are theme tokens and not fixed hex values
+
+A face has to fit every theme and follow a theme switch, and a fixed hex
+reads well in some themes and poorly in others. Storing a token key and
+painting its syntax variable lets each theme decide the hue, the way Git
+identity colors work. A hue also cannot be excluded by value when each theme
+defines its own, so the palette is chosen by role rather than by excluding
+status colors. A hex stays available as the user's own choice, the way the
+project color offers one; it is never picked at random.
+
+### Why the server writes the face and not the UI
+
+A metadata merge patch from the UI deletes a key set to null, diffs against
+what the UI shows, and lands on whatever `lead` is there when it arrives. The
+server's `lead.avatar` writes the whole avatar under the lock the digest
+writes use, only for the mark the user saw, so no color survives, an avatar
+is never stored without its bot, and a pick never lands on a lead that was
+removed or made again.
+
+### Why all faces are one bot family
+
+The face replaces the lead mark, so it still has to say "this is a lead" at
+12px. Every face is the same bot body with a different headpiece; a free
+choice of symbols would make a lead row look like any project or folder row.
+
+### Why a running worker asks before Done and not after
+
+Archive on Done reads whether the worktree is busy only after the work left
+In work, and a worker in another worktree never makes it busy, so Done would
+leave workers running unseen. The question comes before anything changes,
+names the workers, and is the only place the user learns they still run.
 
 ## Multi-run rows
 
@@ -434,9 +649,14 @@ unchanged so ordinary session updates do not invalidate project sections.
   overview in the menu always reaches it. A fusion that starts while the
   overview is shown opens at once (`RunOverview`). The run's row is selected
   while its overview is open or, with no overview, while one of its members is
-  the current session. While an overview is open, session and worktree rows do
-  not show the session it covers as selected, and clicking a worktree or draft
-  row closes it (`closeMainSurfaces`), as a session row does.
+  the current session. While an overview or any other page covers the chat
+  (Archive, Stats, an extension page, everything `isChatCoveredByPage` lists),
+  session, worktree, run, draft and search result rows do not show the session
+  or draft under it as selected, so only the page's row is; closing the page
+  gives the selection back. On the phone and tablet only the run overview
+  counts: an extension page opens there as a sheet over the chat, whose
+  header still names the session, so the row stays selected. Clicking a worktree or draft row closes it
+  (`closeMainSurfaces`), as a session row does.
 - A row in rename keeps its height: the virtual list's 1px margins target
   `data-session-row-box`, which the session row and both rename containers
   carry (`data-session-row` stays on the normal row only, for Shift range
@@ -496,9 +716,11 @@ its number (one line has no room for it; the mark's tooltip names it and a
 click opens it). It shows no date and no session
 count, like the rows around it: the room goes to the title. Every icon before a one-line title
 moves the hover mask in by its width (`--oc-actions-inset`), or the title's
-tail shows through the hover actions. A click opens the latest
-session that is not a review or a fork, else the latest of any kind, else a
-draft in the worktree (`works/workActions.ts`). Its hover actions are Track /
+tail shows through the hover actions. A click opens the work's lead when it
+has one, nested or not, else the latest session that is not a review or a
+fork, else the latest of any kind, else a draft in the worktree
+(`works/workActions.ts`). Track keeps the latest session as its target, so a
+pinned lead does not swallow it. Its hover actions are Track /
 Done, New chat and a menu with Rename task, Move to folder and Delete
 worktree. The row is highlighted while folded if the open session or draft is
 inside it, and also unfolded while the open draft there has no row yet (a
@@ -563,7 +785,9 @@ own name in the branch's place. A session moved into a new worktree takes its
 current session title along (the sidebar's Quick worktree move,
 `lib/worktrees/sessionWorktreeMove.ts`, and the agent's
 `session.moveToWorktree`, `carryToWorktree` in `work-naming.js`): the agent
-may replace that agent-owned seed. A session with explicit `workTitle.by: 'user'`
+may replace that agent-owned seed. Until someone does, the task follows that
+session: renaming it by hand or by the agent renames the task too
+(`web/server/lib/git/task-title-session.ts`), so the row never keeps a name the session dropped. A session with explicit `workTitle.by: 'user'`
 keeps user ownership in the worktree. No marker is required to seed the title.
 A move onto a branch that already exists keeps that branch's name.
 
@@ -655,13 +879,24 @@ the same Mark all as read.
 - Chats rows are one line with the tree's slot (`'tree-chat'`). Chats open
   with a reveal of 3 and 7 more per Show more; pinned chats are always shown
   and never spend that limit. Pinned sessions under a project do spend its
-  limit, so a project or worktree list never opens with more than 7.
+  limit, so a project or worktree list never opens with more than its batch.
   Collapsing a zone header resets its Show more state.
 - Zone collapse state lives in `useSessionProjectViewState` next to project
   collapse and is saved in local storage (`oc.sessions.activityCollapse`). The
   display menu's Collapse all / Expand all set every project and the zones
   (`SIDEBAR_ACTIVITY_KEYS`: Pages, Chats, Pinned, In work and the list by time)
-  together. Session folders keep their own collapse state. Zone and project
+  together. Session folders keep their own collapse state. Project collapse is
+  the instance's (`projects[].sidebarCollapsed`), mirrored into one local key
+  (`oc.sessions.projectCollapse`) per browser origin. After an instance switch
+  that key still names the previous instance's projects, so the first project
+  list the new instance sends replaces it. A fold, Collapse all or Expand all
+  made before that list arrives is replayed over it and only then saved, so a
+  stale list never reaches the instance's settings. Those pending choices are
+  kept per runtime (`oc.sessions.projectCollapse.pending:<runtime key>`), so a
+  reload before the list arrives still replays them. A fold goes into the
+  project store and to the settings writer at once (`updateDesktopSettings`),
+  which debounces it and flushes it with keepalive before the page unloads; a
+  project edit right after it (a reorder) writes the new flags. Zone and project
   headers are sticky. The projects sit under a "Projects"
   caption (a `caption` row, `projectsCaption`) styled as a zone's label, so
   every section has a caption and a project is an item of its list: its label
@@ -669,7 +904,12 @@ the same Mark all as read.
   sessions sets it apart from them. A project a size up and bold, with
   captioned zones above it, read as a heading of another level (maintainer,
   2026-10-28). The caption shows only with something listed above the
-  projects, never in single-project mode. The caption folds like a zone: closed, it
+  projects, never in single-project mode. The exception is a Projects section
+  left empty because the user's groups claim every project: its caption stays,
+  even when it comes first, because its "+" is the desktop sidebar's entry point
+  for adding a project. With no project at all there is no caption. The exception
+  covers grouping by project; an empty list by time still has no caption and no
+  "+". The caption folds like a zone: closed, it
   hides every project (`PROJECTS_CAPTION_COLLAPSE_KEY` in the zones' saved
   collapse set); Expand all opens it, Collapse all leaves it as it is and
   folds the projects one by one. One-line rows (sessions, works, drafts,
@@ -703,13 +943,14 @@ the same Mark all as read.
   the two-line `'timeline-mixed'` row. It opens to what nests under it like
   the one-line row does, which stays one-line zone rows (`'mixed-compact'`)
   under it. It reserves no slot for that: its state sits at the end of the
-  first line, and its chevron takes the place of the second line's first icon
-  (the project's, else the branch's or the space's) while the row is hovered
-  or focused, always on touch layouts (`leadToggle` in
-  `SessionTimelineRowBody`). A row used to stay flat, carrying the requests
+  first line, and a row with something under it draws its chevron in the
+  place of the second line's first icon (the project's, else the space's),
+  with or without the pointer on it (`leadToggle` in
+  `SessionTimelineRowBody`). A row with nothing under it keeps the icon and
+  has no chevron. A row used to stay flat, carrying the requests
   under it as badges; next to a worktree row that opens, that read as a
-  missing chevron, and the maintainer chose the hover swap over a column
-  reserved for it (2026-10-24).
+  missing chevron, and the maintainer chose the chevron in the icon's place
+  over a column reserved for it (2026-10-24).
   A worktree work in a zone is its work row
   naming its project (`mixed`), with its sessions under it; with Detailed
   rows it takes their two lines too (`detailed`): the second names the
@@ -733,6 +974,63 @@ the same Mark all as read.
 - An isolated space without chats still has its work row: it leads its
   project's list while it is made or runs, and closes it otherwise (see
   Spaces). Search leaves it out.
+
+### Day headings in the list by time
+
+The `timeline` zone heads each day it lists with a `date-header` row: Today,
+Yesterday, then the date (`Mar 3`, with the year once it is not this year's:
+`Dec 31, 2025`). A day without work gets no heading. Rows still show no date.
+Pinned, In work, custom sections, the projects and search get no headings.
+
+- **What the day is.** `list/timelineEntries.ts` gives every timeline entry
+  its `activity`: `active` with the lifecycle time that ordered the work
+  (`resolveWorkActivity` in `works/sidebarWorks.ts`), so the first listed
+  session of the work in `orderedSessions`, or its newest archived root
+  session when that placed it higher (`buildWorktreeArchiveAnchors` keeps that
+  time in `archivedAt`). A worktree with only archived sessions files under
+  the day of its newest one.
+- **Lead block.** The projects' root folders, project-root drafts, pinned works
+  the zone keeps in place (pinned worktrees, and works a pinned session
+  orders first) and spaces being made or running with no session yet
+  (`activity.kind === 'lead'`) sit above the first heading with no heading of their
+  own, so an old pin never puts an old date above Today.
+- **Tail.** Worktrees nobody has started a session in, and stopped or failed
+  spaces without one (`activity.kind === 'unstarted'`), follow a last "No sessions yet"
+  heading, so a new empty worktree never sits under a date from months ago.
+  A pinned worktree with no session yet still leads.
+  The per-project status lines stay after it, outside every day.
+- **Each work under its own day.** The lifecycle order compares a subagent
+  shown at the top level with a root by their baseline times, so one active
+  today can sort below yesterday's root. `buildTimelineEntries` regroups the
+  active entries newest day first in their own slots, keeping the lifecycle
+  order within a day, so the orphan heads Today instead of hiding under
+  Yesterday.
+- **Days only descend.** The lanes of a run stay under the day of the newest
+  lane, and any entry still newer than the heading above it stays under that
+  heading, so no day is headed twice.
+- **What nests stays with its parent.** Subsessions, reviews, `/btw` and a
+  worktree's sessions are rows of their parent's entry and share its day,
+  whether Show subagent sessions is on or off.
+- **Interaction.** A heading is a plain `<div>`: not focusable, not draggable,
+  not a drop target, no selection entry (Shift ranges and select-all run
+  across days), no sticky header (the `timeline` header stays sticky) and no
+  section boundary for scroll anchoring. It ends the tree guides above it.
+  The first heading sits close under the zone header; every other one takes
+  `pb-2` on the row before it (`sectionSpacingAfter`).
+- **Text.** The row stores the local day (`timelineDates.ts`), and
+  `SessionSidebarDateHeading` names it in render through `useI18n()`: Today and
+  Yesterday from `common.date.*`, other days through `Intl.DateTimeFormat` for
+  the interface's locale. The date comes from the stored calendar day,
+  formatted in UTC, so a formatter cached before the device changed time zone
+  cannot shift it by a day. It lines up with the row titles in one-line and
+  detailed rows, on the desktop and the phone.
+- **Midnight.** The collection runs the sidebar clock while grouped by time
+  and passes its local day start (`timelineTodayStart`) to the row model, so
+  the list rebuilds when the day turns, not every hour. The clock checks the
+  day apart from the hour (`readSidebarClock`), so a time zone change that
+  crosses midnight inside the same absolute hour still moves Today. Days are
+  local calendar days (`setHours(0, 0, 0, 0)`), so a 23- or 25-hour day around
+  a clock change keeps its own Yesterday.
 
 ## In work
 
@@ -826,14 +1124,48 @@ clears the composer, which starts a fresh draft in the same place. A
 project draft switched to a new Chat takes its text along, and its row goes.
 Opening a row (`works/openSessionDraft.ts`) opens the draft at once with its
 text and server files through `pendingComposerRestore`; attachments stored on
-the server follow once downloaded, if the user is still on the draft. A draft
+the server follow once downloaded, if the user is still on the draft. A
+restored file keeps its stored attachment id (`draftAttachmentId`). Every save
+also names, by id only, each stored attachment no save from this window's
+composer has listed since the draft was opened (still downloading, failed to
+download, added on another device, or lost to a reload), so the server keeps
+it and recreates nothing; only an attachment a save listed and a later one
+leaves out counts as removed by the user. The list is taken when the save is
+called, not when its queued request runs. A composer emptied while such
+attachments exist saves instead of discarding the draft. Telling them apart by the file names cited in the text was rejected:
+two attachments can share a name, and the text can cite a file the user
+deleted. A draft
+started from a sidebar folder shows that folder in the composer and retains its
+folder target when saved and reopened. The label and the send take the folder
+from one scope (`sync/draft-folder-target.ts`): the directory the sidebar opened the
+draft on, never the project's start folder inside a worktree, or the Chats
+root. When the folder is gone or the draft moves to another project or
+worktree, the label hides and the session lands unfiled. Its saved row stays
+in the project or worktree list until the session is sent. A draft
 this device failed to store (offline, or a 413 for attachments over the
-server's limit, which the user is told once) keeps this device's newer copy
-when reopened here. The first draft opened in a folder takes over the text
+server's limit, which the user is told once) still gets its row, built from
+what the device tried to send, and keeps this device's newer copy when
+reopened here: without the row, a first save lost on a bad connection left
+the text in the composer's storage with nothing in the sidebar that leads
+back to it. The store keeps the failed save in localStorage
+(`openchamber.sessionDrafts.unsynced.v1`, each window rewriting only its own
+entry; attachments not uploaded yet keep their id there and their bytes in
+memory, so a send whose answer was lost does not drop a file the server got),
+shows those rows before the server's list arrives, and sends them again after
+each successful list read, which follows a reconnect; a 413 waits for the
+user's next change. Throwing away a draft the server never had removes its row
+for good, offline too. A move that fails (a gone space's draft) leaves the
+draft where it was, since its text on this device is kept under that folder. The first draft opened in a folder takes over the text
 that folder kept under the old per-folder key
 (`readChatDraftClaimingFolderDraft`). Search leaves drafts out. The phone lists
 and opens the same drafts. VS Code has no shared drafts: it keeps the
-per-folder key, where a new draft finds the text left in that folder.
+per-folder key, where a new draft finds the text left in that folder. A draft
+left in an isolated space that is gone (deleted, applied with "Delete the space
+afterwards", or a failed creation dismissed) moves to its project's root with
+its text and attachments once the host's space list no longer names the space,
+and so does the draft open in the composer (`lib/spaces/space-drafts.ts`):
+kept on the space, it opened on a folder nothing answers for and could never
+be sent.
 
 Every way into a new session opens a fresh, empty draft, so several drafts can
 wait in one folder. The draft's project and branch row ends with a "N drafts"
@@ -901,8 +1233,9 @@ chevron, while its saved collapse stays and its delete dialog counts the members
 - A detailed zone row has two lines of fixed height (20px and 16px). An empty
   second line is omitted; a project icon, branch, goal, linked reference,
   waiting request or expansion chevron keeps it visible, and an extension's
-  mark never does. The first holds the title and the action indicator, pin, done hint,
-  status icon and time; hover actions cover that cluster. The second opens
+  mark never does. The first holds the title and the done hint, action indicator, pin,
+  status icon and time; hover actions cover that cluster. The done hint comes and
+  goes, so it opens the cluster: the marks that stay keep their place at the row's end. The second opens
   with the project's icon (and its name, with several projects) and holds the
   branch (or the space's name) and the state cluster: goal glyph, PR (or the zombie warning), extension marks,
   permission/question badges. It shows no provider logo: the model's provider says nothing about
@@ -983,8 +1316,10 @@ chevron, while its saved collapse stays and its delete dialog counts the members
   since they share the work's branch and reference. Every detailed row,
   under a project or in a zone, is laid out the same way: no slot, its text
   10px in at the first level (`sessionDetailedRowPaddingLeft`), the state at
-  the end of the first line, and the chevron over the second line's first
-  icon on hover. Under a project that line names the branch (the project
+  the end of the first line, and the chevron in the place of the second
+  line's first icon: always on a session row that has something under it, on
+  hover or focus on a worktree work and a run, whose marks already say they
+  hold sessions. Under a project that line names the branch (the project
   root's, passed as `secondaryMeta`) but not the project, which its header
   already does; in a zone it opens with the project's icon. A worktree's
   first icon there is the worktree mark tinted by its PR. In a zone, after the
@@ -992,11 +1327,8 @@ chevron, while its saved collapse stays and its delete dialog counts the members
   name reads as a branch there; a worktree's branch carries the worktree mark,
   which is what tells the work from a session, and a space's name its
   instance mark. Under a project a session's line opens with the branch name
-  itself, with no icon; the hover chevron then sits over the name's start,
-  which fades under it (`oc-lead-mask`), and sits above the name, whose mask
-  makes it a layer that would otherwise take the chevron's clicks. Touch
-  layouts show the chevron always, so there it takes its own place before
-  the name. A draft's line
+  itself, with no icon; the chevron then takes its own place before the
+  name. A draft's line
   opens with a pen and names the branch its session will go to once that
   directory's git status is known. A draft without a project icon, branch or
   attachment mark uses one line.
@@ -1014,6 +1346,26 @@ chevron, while its saved collapse stays and its delete dialog counts the members
   the branch as the name, the two names would squeeze each other, and the
   tooltip still opens with the task's name (maintainer, 2026-11-12). Under its
   project, and with one project, the task's name stays on the line.
+
+### Why a detailed row's chevron shows at rest
+
+A detailed session row with sessions under it draws its chevron whether or
+not the pointer is on it, as the one-line row and the phone's rows do. It
+used to appear on hover or focus only, in the place of the second line's
+first icon. An agent's `ownWork` session sits folded under the agent's row,
+so at rest that row looked like a row with nothing under it: a user could not
+find the session and had the agent make it again without `ownWork` (#7758).
+The row still shows no count of what is under it (maintainer, 2026-12-06).
+Where the second line opens with an icon (in a zone), the chevron takes the
+icon's place, so those lines stay aligned. Under a project the line opens
+with the branch name, so the chevron stands before it and a row with
+sessions under it starts its branch name 16px further in than a row without.
+No row reserves a column for the chevron, so a row with nothing under it
+gives up no room; with several projects the project's name stays printed beside it. On a touch layout the
+chevron keeps its 12px place and takes a larger hit area from a
+pseudo-element (`oc-row-lead-toggle` in `styles/mobile.css`): the 36px
+minimum touch layouts give buttons grew it down out of the row's box, which
+clipped the glyph away and left nothing to tap.
 
 ### Why the project's name truncates before the branch
 
@@ -1043,20 +1395,21 @@ can now give rows of the same kind different heights.
 
 The display menu's Show pinned section toggle (`showPinnedSection`,
 `sidebarShowPinnedSection`, per surface, on by default for new installs) adds a `pinned`
-activity zone between Chats and In work. It lists pinned top-level,
-unarchived project sessions in the shared lifecycle order; pinned chats stay
-pinned at the top of Chats. A pinned work stays in its project or folder and
+activity zone between Chats and In work. It lists pinned top-level, unarchived sessions, including Chats, in the shared lifecycle order.
+A pinned work stays in its project or folder, and a pinned Chat stays in Chats,
 in the list by time too, unless the user turns "Also in projects" off on
 Pinned (`keepPinnedInPlace`, on by default); then it is listed in Pinned only
-and leaves its project (`movedSessionIds`, `movedGroupKeys`). Turned off,
+and leaves its project or Chats (`movedSessionIds`, `movedGroupKeys`). Turned off,
 the zone leaves pinned sessions in their projects.
 
-A pinned work is never in work, a session or a worktree alike, in any pin
+Unless "Also in work" on Pinned is on (`pinnedInWork`,
+`sessionWorkIncludesPinned`, one value for all surfaces, off by default), a pinned
+work is never in work, a session or a worktree alike, in any pin
 list: pinning a session closes its work in the same write
 (`setSessionPinned`), Track on a pinned session writes nothing
 (`setSessionWorkState`), the server opens no work in a pinned one
-(`web/server/lib/session-work`), its row offers no Track or Done, and In work
-leaves it out. What is still open (an older build, a worktree pin, which lives
+(`web/server/lib/session-work`), a session's menu shows Track disabled with the
+reason (`TrackBlockedByPinItem`), and In work leaves it out. What is still open (an older build, a worktree pin, which lives
 in git apart from session state, another client) the sidebar closes once it
 sees it (`works/useClosePinnedWork.ts`), each open once, so a refused write is
 not retried and a later open is closed again; that also
@@ -1078,14 +1431,30 @@ so its works stay where the user filed them; the chip brings the old
 behavior back for anyone who wants each work listed once (maintainer,
 2026-11-10).
 
-### Why a pinned work is never in work
+With "Also in work" on, a pin does not touch work state, and a pinned work in
+work shows in both sections. Whether it leaves its project is Pinned's choice
+alone (`isPinned` in `resolveSidebarSectionMembership`), so the order of the
+sections still decides nothing. In work orders by activity without the pin lift.
+Done on a pinned worktree never archives it. Turned off, what is open is closed
+and does not come back by itself.
+
+### Why the sidebar asks the server before closing pinned work
+
+A saved setting is not pushed to other open clients. One that still holds "off"
+would close what another just opened, so `keepsPinnedOutOfWork`
+(`lib/pinnedInWork.ts`) reads the setting first and closes nothing when the
+read fails. Turning the chip off waits for the save for the same reason.
+
+### Why a pinned work is out of work by default
 
 The two sections used to share works, and the higher one listed a work that
 was both pinned and in work. That made the order of sections a rule about
 where a session lives, and a pinned session left its project whenever In work
 took it. A pin is the user's own long-lived shortlist and In work is what they
-are on now, so a pinned work stays out of In work for good (maintainer,
-2026-11-10). The rule lives in the state, not only in the list, so the
+are on now, so a pinned work stays out of In work (maintainer, 2026-11-10). A lead
+is both long-lived and current, which is what "Also in work" is for; it is a
+choice because others pin to take a session out of In work (maintainer,
+2026-11-25). The rule lives in the state, not only in the list, so the
 Overview, extensions and the agent tool read the same thing.
 
 A worktree work is pinned too, from its row's menu (desktop, web) or its swipe
@@ -1156,7 +1525,8 @@ expanded; an order saved before it existed gets it first on read. Its caption
 (`page` rows, `pages/SidebarPageRow.tsx`, from `pages/useSidebarPages.ts`) are
 Overview (while the feature is on), Issues and PRs, Scheduled tasks, Archive,
 Stats, Integrations catalog (not in enterprise mode), then each active
-extension page. A row is a one-line session row: the icon in the tree's slot,
+extension page; that is the default order, and the sections manager hides and
+reorders single pages (`sections/DOCUMENTATION.md`). A row is a one-line session row: the icon in the tree's slot,
 so the label starts where session titles do, the label in the row-title
 colour. An open page fills its row (`oc-selected`) and the next press closes
 it. A page with a shortcut (Overview, Issues and PRs, Archive) shows it in a
@@ -1194,6 +1564,58 @@ rest it is as quiet as the button was.
 
 ## Loading rules
 
+- Authoritative deletion cleanup requires a complete answer from the owning
+  space. A partial or failed space read cannot prove its sessions deleted; a
+  space absent from the authoritative space list takes its sessions with it.
+- Project selection on mount preserves launch navigation, including restored
+  sessions, links and drafts. Only a later user project switch selects that
+  project's remembered session. Unknown ownership keeps the switch pending until
+  authoritative maps can resolve it.
+- A containing worktree may label a session only when it belongs to that session's
+  resolved project. Live branch lookup also checks the containing worktree root
+  for subdirectory sessions, whose own directory rarely has a Git status entry.
+- Worktree prefix lookup runs for each session on sidebar rebuilds and avoids
+  allocating entry pairs or concatenated path prefixes in that loop.
+- Any change to any session record rebuilds the whole structure, so a turn's
+  start and end rebuild it several times, each on every session. What a rebuild
+  asks of each session and depends on nothing else keeps its answer between
+  rebuilds: a session's linked changes and issues per record and URL matcher
+  (`lib/linkedIssues.ts`), a folder's chats root per set of roots
+  (`lib/chatDirectories.ts`). At 4x CPU throttle with 4,000 sessions this took
+  the longest task of a turn from 178 to 160 ms.
+- Root-branch resolution keys its cache by project path and input branch and
+  coalesces initial status bursts. The same input stays cached for 5 minutes;
+  another project's settled branch cannot trigger a quadratic resolution cascade.
+- Row comparators consume precomputed descendant structure and editing lookups.
+  Repeated recursive subtree walks per row make a group rebuild quadratic.
+  Descendant action callbacks key by IDs so a reference-only tree rebuild does
+  not invalidate every row's handler.
+- Folder assignment clears memberships in other scopes first, because the folder
+  store deduplicates within one scope only. Persisted cyclic or disconnected
+  folder and session graphs project from deterministic roots without rewriting
+  their stored parent links.
+- Neighbor and hover prefetch share deduplication and concurrency. Ending a hover
+  cancels only its delayed timer, never an existing neighbor request. Active-session
+  loading finishes before neighbor speculation, and stopped spaces are skipped.
+- Explicit secondary metadata owns branch filtering: a null branch there cannot
+  fall back to a raw worktree branch that the owning projection hid deliberately.
+- Session reference identity includes provider, repository and item. Full branch
+  status wins duplicate summaries; unknown linked change requests remain visible
+  and suppress issue badges. Conflicts take precedence over failing checks, while
+  pending checks and required reviews keep a change request unready to merge.
+- Selecting a session or opening a draft explicitly leaves full-page surfaces,
+  even when it selects the already-current session and no store transition fires.
+- Archive Undo restores exactly the successful IDs on their original runtime.
+  It reopens an archived current session only if the user has not since selected
+  another, and does not undo unrelated side effects such as deleted btw forks.
+- Inline rename waits for menu close and focus cleanup before taking focus. Title
+  selection waits until the seeded title reaches the input, and outside-click
+  handling belongs to that occurrence so duplicate rows cannot save its edit.
+- Scrolling closes row tooltips and suppresses new ones until the gesture stops.
+  Otherwise a stationary pointer opens successive interactive tooltips that stay
+  stacked while their rows move away.
+- Guest-mark tone classes remain literal source strings because the stylesheet
+  generator discovers complete class names statically.
 - Publish bootstrap demand only for the current directory and the selected session's directory. Known project roots and worktrees are topology, not demand: rows and sessions come from the global session list, activity from the global status index and the host status seed. Every directory-scoped read makes OpenCode create and initialize a location, so demanding the whole topology created one per project at startup.
 - Directory demand and refresh requests preserve path case after separator and drive-letter normalization. Case-insensitive sidebar membership keys stay inside the collection projection; sending those keys as paths creates duplicate directory stores and can address a different directory on case-sensitive filesystems.
 - A never-bootstrapped directory is ready only after a complete global snapshot. Before that, the group shows global loading or failure, and Retry reloads the global list. An empty Chats zone shows its loading as a spinner on its own caption and adds no row: the list very often turns out empty, and a loading row pushed every zone below down and back up. Failures still take a row, with Retry. Previously loaded groups stay ready during background polling. Directory failures and denied folder access still use forced bootstrap or native access recovery for the affected directory.
@@ -1201,6 +1623,7 @@ rest it is as quiet as the button was.
 - Hide speculative work when the sidebar/chat surface is hidden: message prefetch, Git/PR enrichment and subscriptions, search listeners, sticky-header observation, and archived-folder derivation stop. Paused work keeps its last result (branches, repository status) instead of clearing it, so reopening neither re-reads every project's Git status nor redraws the list without it. Once shown, the session row tree stays mounted while the desktop sidebar is closed: rebuilding and re-measuring it was the bulk of the reopen frame (`SessionProjectCollection`). The closed sidebar skips its rendering (`content-visibility: hidden` after the close animation, `inert`), so row-owned status, permission and unseen subscriptions still re-render rows on events but cause no style or layout work. The outer sidebar remains mounted, preserving UI state and authoritative directory refresh for an immediate reopen; deferred derived work reruns from current state when visibility returns.
 - A mouse resting within 18 px of the window's start edge below the titlebar while the desktop sidebar is closed shows it over the chat (`useSidebarPeek` in `components/layout`). The edge is measured from document pointer moves; no element sits there, so nothing under it loses clicks. The column stays at zero width, so the chat does not move; the same mounted tree slides out with its rendering resumed and `inert` lifted, and counts as visible for the work above. It slides back once the pointer has been away for 300 ms, on a click outside it, or on Escape. A menu or dialog opened from it (anything with a popup role portalled outside `#root`) or an inline rename holding focus keeps it out until done.
 - Change-request enrichment uses worktree topology only to discover at most 50 unique demanded directories in stable project order. Repository binding selects the primary provider, instance, account, revision, and primary remote; connected accounts outside that binding add no requests, and missing or `needs-attention` bindings create no provider request. The discovery effect keys its restart on the candidate set rather than on row order (`sourceControlDiscoverySignature`): ordinary session activity reorders rows constantly, and a reorder re-reads no binding and spawns no Git process for one (#6084).
+- Over the relay the discovery reads its bindings together, eight at a time inside one background slot (`readWithConcurrency`). Every request there rides one tunnel, so the background gate has no connection pool to protect, and two reads at a time left twenty worktrees waiting seconds of round trips for their branch markers. Direct connections keep one gated read per directory.
 - Binding discovery shares the [repository binding owner](../../../lib/source-control/DOCUMENTATION.md) with editors and pickers. Mounted directory subscriptions refresh affected status demand after binding mutations; the existing status timer does not poll repository bindings. Auth-entry changes update only directories using that entry and do not release or reload bindings.
 - Linked change requests and issues take one path whatever their provider. `getLinkedSidebarChanges` and `getLinkedSidebarIssues` (`lib/linkedIssues.ts`) read each link's address through `useRepositoryUrlMatcher()` into a `RepositoryThreadRef`; rows, worktree headers and the list's followed items (`repositoryRefs` in `list/SessionProjectCollection.tsx`) turn it into a tracked item with `repositoryThread(kind, ref)` and read one `repositoryStates` array (`buildSessionIssueItems`). A change whose state has not arrived is listed uncoloured by its provider's reference (`#12`, `!12`), as is any change no provider reads. The row's reference and status wording come from the provider's descriptor (`formatChangeRequestReference`, `getPrStatusLabel(summary, term, t)`); no surface here names a provider. Tracker items (`source: 'tracker'`, a Linear issue) are followed as `workItem(provider, identifier)` and read through `useTrackedWorkItemStates`: the tracker's own state name, in the issue colour of its category (`getTrackerItemStateLook`), with the tracker's mark from `lib/trackers/presentation.ts`.
 - A worktree's PR badge reads the read contexts the sidebar registered for its directory. When the shown directories change (a sibling worktree deleted or created, a branch renamed), a directory still shown keeps its registration until the fresh read replaces it; only directories that left the shown set, or were registered under another runtime, are released (`list/registeredContextDirectories.ts`), and unmount releases all. Releasing every directory on each change blanked every other badge and branch tint until the binding reads came back (issue 5160).
@@ -1258,17 +1681,19 @@ rest it is as quiet as the button was.
   state (running kind, unread, the move/rename spinner) sits on the right
   before the time. With the state in the slot a running worktree read as a
   chat, its branch mark gone (maintainer, 2026-10-26). Session rows use the
-  one-line form of `SessionTimelineRowBody`: pin, done hint, the live state
+  one-line form of `SessionTimelineRowBody`: done hint, pin, the live state
   and, while a turn runs or until it is read, the turn's duration on the
   right. No row shows a date:
-  every list is ordered by recency and the whole-row tooltip has the time.
+  every list is ordered by recency, the list by time heads its days, and the
+  whole-row tooltip has the time.
   One-line rows (sessions, runs, worktree works, drafts) are 34px: the 20px
   line, 6px above and below, a 1px margin each side (`SESSION_ESTIMATE`). The
   one-line Chats, Pinned, In work and list-by-time rows (`'tree-chat'`,
   `'mixed-compact'`, session and run rows) take the same geometry at level 0,
   so titles read down one edge from the zones into the projects. Detailed
   rows have no slot: their state is on the right too and
-  their chevron swaps in for the second line's first icon. Session, run and draft titles rest a step below full strength
+  their chevron takes the second line's first icon's place: at rest on a
+  session row, on hover or focus on worktree and run rows. Session, run and draft titles rest a step below full strength
   (`oc-title-rest`). Everything
   else on a row (time, branch, counts, icons, a PR's number) is metadata in the
   muted text colour at full strength, never a fraction of it. Only the mark of
@@ -1390,10 +1815,16 @@ rest it is as quiet as the button was.
   collapsed folder headers. It includes descendant activity without mounting
   those sessions; a subtask is never unread on its own. Expanded and archived
   folders do not derive hidden activity.
-- Single-project flat mode reveals 20 root sessions initially and 20 per Show
-  more; Show less resets to 20. Chats keeps its reveal of 3. Elsewhere a
-  Tree worktree group reveals 7 sessions, 7 more per Show more, and 10 in
-  VS Code. Show more and Show less share one row under the list, in the
+- One number sets the reveal of projects, worktrees, Pinned and the user's
+  sections: they show that many works, that many more per Show more, and
+  Show less folds back to it (`sessionBatchSize`, the profile setting
+  `sidebarSessionBatchSize`, 3 to 50, set in the sections manager; the phone
+  has no control and follows it). Unset, a project shows 7, 10 in VS Code,
+  and VS Code's single-project flat mode 20. A run or a worktree spends one
+  slot. Chats keeps its reveal of 3, and In work and the list by time list
+  everything: In work is what is being worked on now, and the list by time is
+  the whole sidebar (maintainer, 2026-11-14). A search shows every match in
+  a zone. Show more and Show less share one row under the list, in the
   micro size so it reads as a control rather than a row: Show more while
   something is hidden, Show less once more than the first batch shows
   (maintainer, 2026-10-27). Reveal
@@ -1415,13 +1846,13 @@ rest it is as quiet as the button was.
 - Cleanup after a PR merge is opt-in (`mergedWorktreeCleanupEnabled`, Settings → Sessions → Finished worktrees, beside archiving on Done, off by default; maintainer decision 2026-10-02). `hooks/useMergedWorktreeCleanup.ts` reads the bound branch PR status (`getFreshestBranchStatusForDirectory`) for each discovered linked worktree and, while the setting is on, has the server follow the open PR of every such worktree, collapsed projects included, so a merge is seen without its row on screen; finding a branch's first PR stays with the rows on screen, and `lib/worktrees/mergedWorktreeCleanup.ts` decides: wait while the host reports a session there running or cannot be asked, a background command runs there, the open session is there, or the worktree is the directory on screen (`lib/worktrees/worktreeUse.ts`, shared with Overview and Works); otherwise archive the worktree with its sessions. An archive keeps uncommitted work and commits outside the merged PR, so the earlier rule (remove only a checkout with nothing to lose, keep the rest) is gone with the checks it needed. A worktree and PR pair that was archived or restored is done with (remembered in local storage). A failed archive is retried after 1, 5 and 15 minutes, then hourly, with a toast only for the first failure; the retry state lives for the app run, so a reload tries again at once. A worktree being archived or removed right now is skipped, so Done and a pass never archive it twice; a worktree the user restored from the archive is marked handled for its PR on the next pass (`takeRestoredWorktree`), since restoring a merged worktree is taking it back. It runs on desktop and web only; VS Code has no worktrees and a phone would race the desktop it drives.
 - CLI/server-created sessions use the low-frequency OpenChamber control event stream to refresh only the created session directory. The same event re-lists the worktrees of the session's project, or of every project when the session's directory is not a project root or a known worktree, so a newly created external worktree gains ownership without a view reload; it does not re-enable broad session or streaming subscriptions.
 - A successful restore on the current runtime promotes only the session's ephemeral list-order rank. It does not change timestamps or live status, and it resets on a runtime switch.
-- `useProjectRepoStatus` reads Git status once per project path while the sidebar is visible. A change to the project list that adds no path (collapse, rename, color, last opened) reads nothing; an added project reads only its own status; a failed read is retried on the next list change. New paths are first read together through `GitAPI.prefetchProjectStatuses`, one batched request that warms the status cache, so the per-project reads after it are cache hits; VS Code has no batched read and reads one by one. Hiding the sidebar or switching runtime starts over.
+- `useProjectRepoStatus` reads Git status once per project path while the sidebar is visible. A change to the project list that adds no path (collapse, rename, color, last opened) reads nothing; an added project reads only its own status; a failed read is retried on the next list change. New paths are prefetched through `GitAPI.prefetchProjectStatuses` while the store joins each directory's own promise. The HTTP adapter streams each completed directory into its cache and store without waiting for the batch; VS Code keeps its native bridge reads. Hiding the sidebar preserves its known paths; showing it re-ensures them, and switching runtime starts over.
 - Structural updates rebuild grouped nodes only for projects whose local sessions, worktrees, repository state, branch, or worktree-ordering ranks changed; unchanged project sections preserve references so memoized group/session descendants skip the update wave. The grouping builder therefore keeps its identity across inputs the section cache compares per project: it reads git branches and lifecycle ranks at call time, and keeps the session ownership map while every session's scope directory is unchanged (the ownership index itself is rebuilt on any session-list change). Without a search query every group shares one empty search-data map, so a rebuilt section does not invalidate the others' group headers.
 - Empty successful lists, unresolved loads, and failed loads are separate UI states. Failed groups expose Retry and retain prior data.
 - List loading and workspace initialization have separate states. The spinner follows only the list queue; config, MCP, LSP, and live-state recovery cannot keep a successful empty list spinning. A core initialization failure has a separate localized notice and reuses the retry/native-access actions without clearing loaded sessions.
 - Directory permission failures remain visible even when stale sessions are retained. Flat groups inspect every represented root/worktree directory; local Desktop may open the native picker for the exact failed directory, while other runtimes keep the ordinary Retry action.
 - Pins and folder assignments are not pruned from the first startup snapshot or from optimistic mutations. Confirmed local deletion and routed external deletion clean immediately; a later authoritative omission after an established baseline covers missed external delete events.
-- Pending-permission/question row badges ride in the meta cluster at the row's end with the time and status, and hide with it on hover or while the row menu is open, except on non-VS Code always-visible-actions rows, which reserve permanent padding and keep the cluster shown. VS Code hover-reveals its actions over the row's right edge even under `alwaysShowActions`, so its cluster keeps hiding.
+- Pending-permission/question row badges are buttons, and a one-line row keeps them past its meta cluster at the row's end, outside what hides on hover or while the row menu is open. The hover actions then sit beside them: `resolveSessionRowActionLayout` moves the actions in by the badges' width (`endBadgeCount`) and widens the title's actions reserve by the same amount, so a row's text does not move when the pointer arrives and the badge stays under it. Rows without a badge keep the plain layout. Always-visible-actions rows already reserve the actions' room, as padding on the row or on the cluster at its end, so they keep their actions where they are. VS Code shows its actions only on hover even under `alwaysShowActions`, and it makes room for them with hover padding on the row; with badges at the end that padding would pull the badges out from under the pointer, so there the actions move in beside the badges as above, and the hover padding goes on the meta cluster before the badges instead (`endBadgeActionsRoomClass`). A detailed row shows the badges on its second line, which the actions never cover. In multi-select the badges are plain marks inside the meta cluster again and hide with it. Like the phone's, the badge buttons opt out of the 36px minimum a touch layout gives buttons (`mobile.css`), so a tablet's desktop rows keep the 12px glyph in line.
 - A row's menu (session, worktree, run, project header) is its right-click menu. With a mouse there is no "⋯" button for it: it only repeated the right click and took room the title fades under. Touch screens keep the button: always shown in touch layouts (`alwaysShowActions`: the phone surface and tablets), and revealed like the other row actions on a touch screen elsewhere, such as the desktop app on a touch laptop (`pointer-fine:hidden` hides it for a mouse). The hover reserves count it only where it always shows, since a hover comes from a mouse. VS Code's webview leaves the right click to the page, so it has no button either. From the keyboard, Shift+F10 on a focused row opens the same menu under it (`components/ui/contextMenuKeyboard.ts`, wired into `ContextMenuTrigger`); Mac browsers do not turn that key into a right click themselves. The reserve the hover actions take is counted from the buttons actually shown.
 - Hover-revealed actions on session rows, worktree headers and project headers swap in over the row's end (the right, or the left in a right-to-left layout) at once, without a fade; they do not re-lay the row out. What they cover (date, branch, badges, indicators) hides in the same step, and the title or label's tail fades away under them through the `oc-actions-mask` utility (`index.css`): the row's text line is an `@container`, `--oc-actions-reserve` says how far the actions reach in from its end edge, `--oc-actions-inset` how far the masked text starts from its start edge. A title whose own direction differs from the interface (`dir="auto"`) starts under the actions, so it takes `padding-inline-start` of the reserve instead of the fade. Reserves, insets and the mask's own gradient stops are rem so they track the interface font size, and the mask multiplies reserves and insets by `--padding-scale` because the buttons and offsets they describe are spacing tokens that grow with the density setting; a pixel reserve would stop short of the buttons at larger sizes and let the title show through. Change a reserve whenever an action's size, count or offset changes. Only permanently shown actions (`alwaysShowActions`) take layout room.
 - Tooltips that list PRs or issues (session rows, timeline PR badges, worktree headers) render them as links through `sessions/SidebarRefLinks.tsx`. A link into a repository that is none of the project's names it after the number (`#118826 · dotnet/runtime · Completed`), since numbers are per repository; the repository is the part that truncates, and it is asked only while the tooltip is open. The chat's Context sources rows name it the same way (`useOutsideRepository`), where the title is what truncates. The PR badge and header tooltips close 750 ms after the pointer leaves, so the pointer can travel in; the whole-row tooltip closes at once and relies on the popup staying open while the pointer heads into it. The row and header action buttons sit in their own `TooltipProvider`: the pointer crosses them on the way, and a same-group tooltip would replace the open one at once. Every row but VS Code's has the whole-row tooltip, opening to the right (title, time, project, branch, links, recap); every other tooltip on a row, a header's folder name included, opens above its element (`sessions/RowMarkTooltip.tsx` for status marks), so it never covers the neighbouring marks and actions. A session menu item that opens a submenu explains itself only while disabled: the hint would cover the open submenu.
@@ -1470,6 +1901,10 @@ light palette. Folder and archive labels take `oc-group-label`, three
 quarters of the way to body text, for the same reason: at 85% of body text
 they fell under the resting titles they contain in every light palette.
 
+### Why a one-line row's badges sit beside the hover actions and not under them
+
+The badges open the waiting session, so they have to stay reachable on the hover that reaches them. Inside the meta cluster they hid as the pointer arrived, and the actions took their place. Moving the badges in on hover would shift them under the pointer; reserving their room all the time would cost every row title width. Moving the actions in by the badges' width costs only the rows that wait.
+
 ### Why hover actions appear without a fade
 
 The actions and what they cover swap in one step. A fade on every pointer
@@ -1499,8 +1934,9 @@ members, as the run itself does; the survivor Keep leaves has no run to show.
 A session row's menu is already as long as it should be. A new session-level
 action goes where actions of its kind already live, such as the chat's
 work-status panel (`components/chat/work-status/`), and not into the row menu;
-a "Link PR" entry there was turned down for this reason. Keep warm is the one
-item added since, because the maintainer asked for that placement. Add a menu
+a "Link PR" entry there was turned down for this reason. Keep warm, and Take
+over on an agent's worker session only, are the items added since, because the
+maintainer asked for those placements. Add a menu
 item only when the maintainer asks for that placement.
 
 ### Hierarchy ideas that were tried and rejected
@@ -1539,6 +1975,13 @@ or a session in the project root with what grew out of it), named for its task,
 with the grouping as its only choice (2026-10). Rows are one line with no
 project icon and no date: the order already says how recent a work is, the
 tooltip names its project and time, and the room goes to the title.
+
+### Why the list by time has day headings and its rows still no date
+
+One long run by recency made earlier work hard to find. The maintainer
+accepted day headings the way a phone's lists show them, with no new setting (#6325).
+A date on every row would spend the width the title needs and repeat itself
+down a day; one heading per day says it once.
 
 ### Why a worktree is listed among the project's sessions
 
@@ -1644,3 +2087,45 @@ anchored like a session doing so. A hidden list (the phone's while projects
 are reordered) keeps nothing. The sidebar never scrolled to a session the
 user opened or created, and still does not; the phone's drawer brings its
 row into view after the anchor (`scrollRequest`).
+
+### Why rows read the live record and the structure rebuilds on a structural key
+
+Every change to a session record replaced the global list, and the sidebar
+rebuilt its whole structure from about 4,000 sessions for it: several times at
+each turn's start and end, while the rows that changed were one to three. The
+structure now keeps its input list while every record in it has the same
+structural key (`list/sidebarStructureKey.ts`): the record minus the fields
+only a row shows (tokens, cost, outcome, model, agent, `time.idle` and the
+`openchamber.turn` metadata), plus the facts the structure derives from them
+(a done or review suggestion, which `time.idle` decides). `time.updated`
+counts only while the sidebar reads it: projects sorted by recent activity, a
+custom section filtered by activity, a search. A row reads its session's
+current record from the global store by id (`sessions/useLiveSessionNode.ts`),
+so what it shows follows the record even when the structure kept an older one.
+The live marks of a row (running, unread, the turn's length) already come from
+stores of their own. A new field read by the structure belongs in the key, and
+the key test (`sidebarStructureKey.test.ts`) names the fields left out.
+Rejected: patching one row inside the built structure, which every derived
+index (ownership, grouping, sections, row model) would have to support.
+Measured at 4x CPU throttle with 4,000 sessions and four sessions in a turn:
+structure builds per turn went from 5 to 7 down to 2 and the sidebar's time
+from about 420 to 285 ms; time in tasks over 50 ms fell by 37 percent. What
+still rebuilds the derived indexes at a turn's start and end is the ordering
+store: a session going active and settling again publishes new ranks, and
+group order reads those ranks too.
+
+### Why archived children get a list of their own and walks push one child at a time
+
+The children of a session come from two sources: the active tree, built once
+per structure and kept while the structure key holds, and the archived list,
+which changes on every archive, restore or update of an archived record.
+`withArchivedChildren` (`list/sessionCollection.ts`) copies a parent's active
+list before it adds that parent's archived children, so the active tree stays
+as built and each archived child is listed once however often the archived
+list changes. Rejected: appending to the active lists in place, which listed
+every archived child again on each change; with 500 archived children under
+one parent, 123 changes made a list of 123,001 entries. The walks over
+`childrenMap` (`buildSessionRootIndex`, `collectWorkSessions`) push one child
+per call, because `stack.push(...children)` passes every child as an argument
+and the engine throws `RangeError: Maximum call stack size exceeded` past
+about 120,000 of them in Chromium.

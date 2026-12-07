@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import os from 'node:os';
 import path from 'node:path';
@@ -11,11 +11,13 @@ import { createChatsScope } from '../scheduled-tasks/chats-scope.js';
 import { createExistingSessionTasks } from '../scheduled-tasks/existing-session.js';
 import { createProjectConfigRuntime } from '../projects/project-config.js';
 import { createPrWatchRuntime } from '../pr-watch/runtime.js';
+import { createLaterPages } from './later-pages.js';
 
 const createPersistedScheduleService = async (schedule) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-control-schedule-'));
   let failRename = false;
   let syncsUntilFailure = 0;
+  let syncWritesState = false;
   const config = createProjectConfigRuntime({
     fsPromises: {
       ...fs,
@@ -49,6 +51,9 @@ const createPersistedScheduleService = async (schedule) => {
     scheduledTasksRuntime: {
       syncProject: async (id) => {
         if (syncsUntilFailure > 0 && --syncsUntilFailure === 0) throw new Error('fixture scheduler sync failed');
+        if (syncWritesState) {
+          for (const { id: taskId } of await config.listScheduledTasks(id)) await config.updateScheduledTaskState(id, taskId, { updatedAt: Date.now() });
+        }
         return config.listScheduledTasks(id);
       },
     },
@@ -58,15 +63,31 @@ const createPersistedScheduleService = async (schedule) => {
   return {
     upsert, task, history, unrelated,
     update: (input) => service.execute('schedule.update', { projectId: 'project-1', taskId: task.id, ...input }),
+    create: (input) => service.execute('schedule.create', { projectId: 'project-1', daily: '09:00', model: 'provider/model', ...input }),
     bytes: () => fs.readFile(file, 'utf8'),
     read: async () => JSON.parse(await fs.readFile(file, 'utf8')),
     failWrite: (value) => { failRename = value; },
     failPostSaveSync: () => { syncsUntilFailure = 2; },
+    syncWritesState: () => { syncWritesState = true; },
     cleanup: () => fs.rm(root, { recursive: true, force: true }),
   };
 };
 
 describe('persisted schedule.update patches', () => {
+  it('turns permission auto-accept on and off through schedule.update and refuses a non-boolean', async () => {
+    const fixture = await createPersistedScheduleService({ kind: 'daily', times: ['09:00'] });
+    try {
+      await fixture.update({ permissionAutoAccept: true });
+      expect((await fixture.read()).scheduledTasks[0].execution.permissionAutoAccept).toBe(true);
+      await fixture.update({ prompt: 'Still on' });
+      expect((await fixture.read()).scheduledTasks[0].execution.permissionAutoAccept).toBe(true);
+      await fixture.update({ permissionAutoAccept: false });
+      expect((await fixture.read()).scheduledTasks[0].execution).not.toHaveProperty('permissionAutoAccept');
+      await expect(fixture.update({ permissionAutoAccept: 'yes' })).rejects.toMatchObject({ statusCode: 400, message: 'permissionAutoAccept must be a boolean' });
+      await expect(fixture.update({ permissionAutoAccept: true, targetSessionId: 'ses_existing' })).rejects.toMatchObject({ statusCode: 400 });
+    } finally { await fixture.cleanup(); }
+  });
+
   it.each([
     [{ kind: 'once', date: '2099-05-06', time: '09:00' }, { kind: 'once', date: '2099-05-06', time: '13:45', timezone: 'Pacific/Auckland' }],
     [{ kind: 'weekly', weekdays: [1, 4], times: ['09:00'] }, { kind: 'weekly', weekdays: [1, 4], times: ['13:45'], timezone: 'Pacific/Auckland' }],
@@ -132,6 +153,72 @@ describe('persisted schedule.update patches', () => {
       expect(await fixture.bytes()).toBe(before);
       await fixture.update({ name: 'Recovered' });
       expect((await fixture.read()).scheduledTasks[0].name).toBe('Recovered');
+    } finally { await fixture.cleanup(); }
+  });
+
+  it.each([
+    ['prompt', 20_000, 'execution.prompt is invalid: at most 20000 characters'],
+    ['name', 80, 'task.name is invalid: at most 80 characters'],
+  ])('refuses a %s over the limit on update and create, and saves one at the limit whole', async (field, limit, message) => {
+    const fixture = await createPersistedScheduleService({ kind: 'once', date: '2099-05-06', time: '09:00' });
+    try {
+      fixture.syncWritesState();
+      const withoutState = ({ scheduledTasks, ...rest }) => ({ ...rest, scheduledTasks: scheduledTasks.map(({ state: _state, ...task }) => task) });
+      const before = await fixture.read();
+      await expect(fixture.update({ [field]: 'x'.repeat(limit + 1) })).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining(message) });
+      await expect(fixture.create({ name: 'New', prompt: 'Run', [field]: 'x'.repeat(limit + 1) })).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining(message) });
+      const after = await fixture.read();
+      expect(withoutState(after)).toEqual(withoutState(before));
+      expect(after.scheduledTasks[0].state.updatedAt).not.toBe(before.scheduledTasks[0].state.updatedAt);
+
+      await fixture.update({ [field]: 'x'.repeat(limit) });
+      const saved = (await fixture.read()).scheduledTasks[0];
+      expect(field === 'name' ? saved.name : saved.execution.prompt).toBe('x'.repeat(limit));
+      await fixture.create({ name: 'New', prompt: 'Run', [field]: 'y'.repeat(limit) });
+      expect((await fixture.read()).scheduledTasks).toHaveLength(3);
+    } finally { await fixture.cleanup(); }
+  });
+
+  it('refuses a source branch over 200 characters as a client error, not a server error', async () => {
+    const fixture = await createPersistedScheduleService({ kind: 'once', date: '2099-05-06', time: '09:00' });
+    try {
+      const before = await fixture.bytes();
+      await expect(fixture.update({ runInWorktree: true, baseBranch: 'b'.repeat(201) }))
+        .rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('baseBranch is invalid: at most 200 characters, got 201') });
+      expect(await fixture.bytes()).toBe(before);
+      await fixture.update({ runInWorktree: true, baseBranch: 'b'.repeat(200) });
+      expect((await fixture.read()).scheduledTasks[0].baseBranch).toBe('b'.repeat(200));
+    } finally { await fixture.cleanup(); }
+  });
+
+  it('refuses a source branch with a space or control character as a client error', async () => {
+    const fixture = await createPersistedScheduleService({ kind: 'once', date: '2099-05-06', time: '09:00' });
+    try {
+      const before = await fixture.bytes();
+      for (const baseBranch of ['feature/with space', 'feature/tab\there']) {
+        await expect(fixture.update({ runInWorktree: true, baseBranch }))
+          .rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining('baseBranch is invalid: a branch name cannot contain spaces or control characters') });
+      }
+      expect(await fixture.bytes()).toBe(before);
+    } finally { await fixture.cleanup(); }
+  });
+
+  it.each([
+    ['kind', { kind: 'hourly' }, 'schedule.kind is invalid'],
+    ['timezone', { kind: 'daily', times: ['09:00'], timezone: 'Mars/Base' }, 'schedule.timezone is invalid'],
+    ['times entry', { kind: 'daily', times: ['9am'] }, 'schedule.times is invalid'],
+    ['daily without times', { kind: 'daily', times: [] }, 'schedule.times is invalid'],
+    ['weekly without times', { kind: 'weekly', weekdays: [1] }, 'schedule.times is invalid'],
+    ['weekdays', { kind: 'weekly', times: ['09:00'], weekdays: [7] }, 'schedule.weekdays is invalid'],
+    ['once date', { kind: 'once', date: '2099-13-40', time: '09:00' }, 'schedule.date is invalid'],
+    ['once time', { kind: 'once', date: '2099-05-06', time: '25:00' }, 'schedule.time is invalid'],
+  ])('refuses a bad schedule %s as a client error, not a server error', async (_name, schedule, message) => {
+    const fixture = await createPersistedScheduleService({ kind: 'once', date: '2099-05-06', time: '09:00' });
+    try {
+      const before = await fixture.bytes();
+      await expect(fixture.upsert('project-1', { ...fixture.task, schedule }))
+        .rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining(message) });
+      expect(await fixture.bytes()).toBe(before);
     } finally { await fixture.cleanup(); }
   });
 
@@ -221,9 +308,31 @@ const createService = (overrides = {}) => {
 };
 
 describe('OpenChamber control service', () => {
-  it('reports an unavailable task board when this runtime does not provide one', async () => {
-    const { service } = createService();
-    await expect(service.execute('flow.list', {}, '/repo')).rejects.toMatchObject({ statusCode: 503 });
+  it('omits empty answer messages and forwards nonempty messages unchanged', async () => {
+    const { service, client } = createService();
+    client.session.list.mockResolvedValue({ data: [{ id: 'ses_1', location: { directory: '/repo' } }] });
+    const reply = vi.fn(async () => {});
+    const cancel = vi.fn(async () => {});
+    client.permission = { reply };
+    client.session.form = { cancel };
+    for (const message of [undefined, null, '', ' Keep this spacing ']) {
+      await service.answerPermission({ sessionID: 'ses_1', requestID: 'per_1', decision: 'reject', message });
+      await service.answerForm({ sessionID: 'ses_1', formID: 'frm_1', answer: null, message });
+    }
+    expect(reply.mock.calls).toEqual([
+      [{ sessionID: 'ses_1', requestID: 'per_1', decision: 'reject' }],
+      [{ sessionID: 'ses_1', requestID: 'per_1', decision: 'reject' }],
+      [{ sessionID: 'ses_1', requestID: 'per_1', decision: 'reject' }],
+      [{ sessionID: 'ses_1', requestID: 'per_1', decision: 'reject', message: ' Keep this spacing ' }],
+    ]);
+    expect(cancel.mock.calls).toEqual([
+      [{ sessionID: 'ses_1', formID: 'frm_1' }],
+      [{ sessionID: 'ses_1', formID: 'frm_1' }],
+      [{ sessionID: 'ses_1', formID: 'frm_1' }],
+      [{ sessionID: 'ses_1', formID: 'frm_1', message: ' Keep this spacing ' }],
+    ]);
+    expect(reply.mock.calls[0][0]).not.toHaveProperty('message');
+    expect(cancel.mock.calls[0][0]).not.toHaveProperty('message');
   });
 
   it('creates a target task with inherited selection and accepts retargeting on update', async () => {
@@ -262,6 +371,7 @@ describe('OpenChamber control service', () => {
       model('a', 'new', 3, 'fam'), model('a', 'older', 2, 'fam'), model('a', 'secret', 4),
       model('b', 'old', 1, 'bfam'), model('b', 'newer', 5, 'bfam'),
     ] })) };
+    client.plugin = { list: async () => ({ data: [{ state: { status: 'active' } }] }) };
     client.provider = { list: vi.fn(async () => ({ data: [{ id: 'a', name: 'Alpha' }, { id: 'b', name: 'Beta' }] })) };
 
     const first = await service.execute('models.search', {}, '/repo');
@@ -284,6 +394,7 @@ describe('OpenChamber control service', () => {
       readSettingsFromDiskMigrated: vi.fn(async () => ({ favoriteModels: [], recentModels: [], hiddenModels: [] })),
     });
     client.model = { list: vi.fn(async () => ({ data: [model('glm-5.3-highspeed', 2), model('glm-5.2', 1), model('glm-5.3', 2)] })) };
+    client.plugin = { list: async () => ({ data: [{ state: { status: 'active' } }] }) };
     client.provider = { list: vi.fn(async () => ({ data: [{ id: 'z', name: 'Zed' }] })) };
 
     const found = await service.execute('models.search', { query: 'glm' }, '/repo');
@@ -304,6 +415,7 @@ describe('OpenChamber control service', () => {
       daily: ' 09:00 ',
       goal: true,
       goalTokenBudget: 5000,
+      permissionAutoAccept: true,
     })).resolves.toEqual({ task: { id: 'task-1' }, created: true });
     expect(scheduledTaskService.resolveProjectID).toHaveBeenCalledWith({ projectId: undefined, directory: '/repo' });
     expect(scheduledTaskService.upsert).toHaveBeenCalledWith('project-1', expect.objectContaining({
@@ -311,6 +423,22 @@ describe('OpenChamber control service', () => {
       schedule: { kind: 'daily', times: ['09:00'] },
       execution: expect.objectContaining({ providerID: 'provider', modelID: 'model', goalEnabled: true, goalTokenBudget: 5000 }),
     }));
+    const upsertedTask = scheduledTaskService.upsert.mock.calls[0][1];
+    expect(upsertedTask.execution.permissionAutoAccept).toBe(true);
+  });
+
+  it('omits permissionAutoAccept when the schedule input does not set it', async () => {
+    const { service, scheduledTaskService } = createService();
+    scheduledTaskService.upsert.mockResolvedValue({ task: { id: 'task-2' }, created: true });
+    await expect(service.execute('schedule.create', {
+      directory: '/repo',
+      name: 'Plain',
+      prompt: 'Run checks',
+      model: 'provider/model',
+      daily: '09:00',
+    })).resolves.toEqual({ task: { id: 'task-2' }, created: true });
+    const upsertedTask = scheduledTaskService.upsert.mock.calls[0][1];
+    expect('permissionAutoAccept' in upsertedTask.execution).toBe(false);
   });
 
   it('creates an isolated task and refuses isolation with an existing session', async () => {
@@ -504,12 +632,13 @@ describe('OpenChamber control service', () => {
     await service.execute('session.create', { title: 'Side task', prompt: 'Go' }, '/repo', { contextSessionId: 'ses_caller' });
     expect(sessionService.create).toHaveBeenCalledWith({ directory: '/repo', title: 'Side task', prompt: 'Go', promptedBySessionId: 'ses_caller' });
 
+    sessionService.send.mockResolvedValue({ sessionId: 'ses_other', directory: '/repo', promptDispatched: true });
     await service.execute('session.send', { sessionId: 'ses_other', directory: '/repo', prompt: 'Go' }, '/repo', { contextSessionId: 'ses_caller' });
-    expect(sessionService.send).toHaveBeenLastCalledWith('ses_other', { directory: '/repo', prompt: 'Go', promptedBySessionId: 'ses_caller' });
+    expect(sessionService.send).toHaveBeenLastCalledWith('ses_other', { directory: '/repo', prompt: 'Go', promptedBySessionId: 'ses_caller' }, 'ses_caller');
 
     // A session prompting itself has nothing to link back to.
     await service.execute('session.send', { sessionId: 'ses_caller', directory: '/repo', prompt: 'Go' }, '/repo', { contextSessionId: 'ses_caller' });
-    expect(sessionService.send).toHaveBeenLastCalledWith('ses_caller', { directory: '/repo', prompt: 'Go' });
+    expect(sessionService.send).toHaveBeenLastCalledWith('ses_caller', { directory: '/repo', prompt: 'Go' }, 'ses_caller');
   });
 
   it('names the calling session\'s task, and says so when the server cannot', async () => {
@@ -552,6 +681,33 @@ describe('OpenChamber control service', () => {
     await expect(service.execute('session.send', { sessionId: 'ses_1', prompt: 'Go', pullRequest: 42 }, '/repo'))
       .rejects.toThrow('pullRequest applies only to session.create');
     expect(sessionService.send).not.toHaveBeenCalled();
+  });
+
+  it('passes existingBranch and setUpstream through on session.create and rejects it on send/fork', async () => {
+    const { service, sessionService } = createService();
+    await service.execute('session.create', {
+      worktree: ' fix-x ',
+      existingBranch: ' dre/fix/x ',
+      setUpstream: true,
+    }, '/repo');
+    expect(sessionService.create.mock.calls).toEqual([
+      [{ directory: '/repo', worktree: { name: 'fix-x', existingBranch: 'dre/fix/x' }, setUpstream: true }],
+    ]);
+
+    await expect(service.execute('session.create', { existingBranch: ' dre/fix/x ' }, '/repo'))
+      .rejects.toMatchObject({ statusCode: 400, message: 'existingBranch needs worktree: pass the folder name for the worktree that checks the branch out' });
+    for (const existingBranch of ['  ', 42, null]) {
+      await expect(service.execute('session.create', { worktree: 'fix-x', existingBranch }, '/repo'))
+        .rejects.toMatchObject({ statusCode: 400, message: 'existingBranch must be a non-empty branch name' });
+    }
+    expect(sessionService.create).toHaveBeenCalledTimes(1);
+
+    await expect(service.execute('session.send', { sessionId: 'ses_1', prompt: 'Go', existingBranch: 'dre/fix/x' }, '/repo'))
+      .rejects.toThrow('existingBranch applies only to session.create or session.moveToWorktree');
+    await expect(service.execute('session.fork', { sessionId: 'ses_1', existingBranch: 'dre/fix/x' }, '/repo'))
+      .rejects.toThrow('existingBranch applies only to session.create or session.moveToWorktree');
+    expect(sessionService.send).not.toHaveBeenCalled();
+    expect(sessionService.fork).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -782,6 +938,16 @@ describe('OpenChamber control service', () => {
       .resolves.toEqual({ sessionId: 'ses_repo', directory: '/repo', sessionStatus: { type: 'idle' } });
   });
 
+  it('reads an unscoped session where it lives instead of the tool context directory', async () => {
+    const { service, client } = createService();
+    client.session.get.mockResolvedValue({ id: 'ses_moved', location: { directory: '/repo/worktrees/moved' } });
+
+    await expect(service.execute('session.status', { sessionId: 'ses_moved' }, '/current-session'))
+      .resolves.toEqual({ sessionId: 'ses_moved', directory: '/repo/worktrees/moved', sessionStatus: { type: 'idle' } });
+    await expect(service.execute('session.messages', { sessionId: 'ses_moved' }, '/current-session'))
+      .resolves.toMatchObject({ directory: '/repo/worktrees/moved' });
+  });
+
   it('rejects an unknown project instead of reading another directory', async () => {
     const { service, client } = createService();
     await expect(service.execute('session.list', { projectId: 'missing' }, '/current-session'))
@@ -842,20 +1008,6 @@ describe('OpenChamber control service', () => {
         .resolves.toMatchObject({ sessionStatus: { type: 'waiting' } });
       const listed = await service.execute('session.list', { directory: '/repo', withStatus: true });
       expect(listed.sessions.map((session) => session.status.type)).toEqual(['waiting', 'busy', 'idle']);
-    });
-
-    it('does not count a permission the server answers by itself', async () => {
-      const readPendingRequests = () => ({ ses_1: { permissions: [{ id: 'per_1', directory: '/repo' }], forms: [], pages: [] } });
-      const isPermissionAutoAnswered = vi.fn(async () => true);
-      const { service, client } = createService({ readPendingRequests, isPermissionAutoAnswered });
-      client.session.active.mockResolvedValue({ ses_1: { type: 'running' } });
-      await expect(service.execute('session.status', { sessionId: 'ses_1', directory: '/repo' }))
-        .resolves.toMatchObject({ sessionStatus: { type: 'busy' } });
-      expect(isPermissionAutoAnswered).toHaveBeenCalledWith('ses_1', '/repo', 'per_1');
-
-      isPermissionAutoAnswered.mockResolvedValue(false);
-      await expect(service.execute('session.status', { sessionId: 'ses_1', directory: '/repo' }))
-        .resolves.toMatchObject({ sessionStatus: { type: 'waiting' } });
     });
 
     it('reads idle when a request outlived its stopped turn', async () => {
@@ -978,6 +1130,43 @@ describe('OpenChamber control service', () => {
       expect(client.session.list).toHaveBeenCalledTimes(1);
     });
 
+    it('marks the leads and lists only them, in every project', async () => {
+      const { service, client } = createService();
+      const lead = { openchamber: { lead: { at: 1 } } };
+      client.session.list.mockResolvedValue({ data: [session('lead', { metadata: lead }), session('plain'), session('copy', { parentID: 'lead', metadata: lead })] });
+      const everything = await service.execute('session.list', {}, '/repo');
+      expect(everything.sessions.map(({ id, lead: marked }) => [id, marked])).toEqual([['lead', true], ['plain', undefined]]);
+      const leads = await service.execute('session.list', { leads: true }, '/repo');
+      expect(leads.sessions.map(({ id }) => id)).toEqual(['lead']);
+      expect(client.session.list.mock.calls.at(-1)[0]).not.toHaveProperty('directory');
+    });
+
+    it('lists the sessions the caller created with ownWork, with their status, and archives only those', async () => {
+      const archive = vi.fn(async () => ({ archived: [], failedIds: [] }));
+      const { service, client } = createService();
+      const report = { state: 'waiting', summary: 'Verify is running', waitingFor: 'bun run verify', minutes: 20, at: 5 };
+      const child = (id, parentID, extra = {}) => session(id, { metadata: { openchamber: { kind: 'operator-child', parentID, ...extra } } });
+      const records = [child('mine', 'ses_lead', { report: { ...report, afterIdleId: 'msg_idle' } }), child('quiet', 'ses_lead'), child('theirs', 'ses_other'), session('plain'), session('sub', { parentID: 'ses_lead' })];
+      client.session.active.mockResolvedValue({ mine: { type: 'running' } });
+      client.session.list.mockResolvedValue({ data: records });
+      client.session.get.mockImplementation(async ({ sessionID }) => records.find((record) => record.id === sessionID));
+
+      const result = await service.execute('session.list', { mine: true }, '/repo', { contextSessionId: 'ses_lead' });
+      expect(result.sessions.map(({ id, status }) => [id, status.type])).toEqual([['mine', 'busy'], ['quiet', 'idle']]);
+      // Each child's own status comes along, so a lead reads its children's states in one call.
+      expect(result.sessions.map((listed) => listed.report)).toEqual([report, undefined]);
+      expect((await service.execute('session.list', {}, '/repo')).sessions.every((listed) => listed.report === undefined)).toBe(true);
+      await expect(service.execute('session.list', { mine: true }, '/repo')).rejects.toMatchObject({ statusCode: 400 });
+
+      const { service: archiving, client: archiveClient } = createService({ sessionService: { archive } });
+      archiveClient.session.get.mockImplementation(async ({ sessionID }) => records.find((record) => record.id === sessionID));
+      await expect(archiving.execute('session.archive', { sessionId: 'theirs' }, '/repo', { contextSessionId: 'ses_lead' })).rejects.toMatchObject({ statusCode: 403 });
+      await expect(archiving.execute('session.archive', { sessionId: 'plain' }, '/repo', { contextSessionId: 'ses_lead' })).rejects.toMatchObject({ statusCode: 403 });
+      expect(archive).not.toHaveBeenCalled();
+      expect(await archiving.execute('session.archive', { sessionId: 'mine' }, '/repo', { contextSessionId: 'ses_lead' })).toEqual({ sessionId: 'mine', archived: true });
+      expect(archive).toHaveBeenCalledWith({ ids: ['mine'] });
+    });
+
     it('never answers busy with an empty list it could not read', async () => {
       const { service, client } = createService();
       client.session.active.mockRejectedValue(new Error('unavailable'));
@@ -1064,6 +1253,20 @@ describe('OpenChamber control service', () => {
       expect(updateSessionMetadata).toHaveBeenCalledTimes(1);
     });
 
+    it('tracks and lists a pinned session in work once the user allows it', async () => {
+      const updateSessionMetadata = vi.fn(async () => ({ changed: true }));
+      const { service, client } = createService({
+        ...withSettings({ sessionWorkIncludesPinned: true }), updateSessionMetadata, isWorktreePinned: async () => true,
+      });
+      const pinned = { metadata: { openchamber: { pinned: { at: 1 }, work: { state: 'open' } } } };
+      client.session.get.mockImplementation(async ({ sessionID }) => session(sessionID, pinned));
+      client.session.list.mockResolvedValue({ data: [session('a', pinned)], cursor: {} });
+
+      await expect(service.execute('session.track', { sessionId: 'a' })).resolves.toMatchObject({ inWork: true });
+      const { sessions } = await service.execute('session.list', { inWork: true });
+      expect(sessions.map(({ id }) => id)).toEqual(['a']);
+    });
+
     it('reports an unknown session and a server that cannot write', async () => {
       const tagged = Object.assign(new Error('Session not found'), { _tag: 'SessionNotFoundError' });
       const { service, client } = createService({ updateSessionMetadata: vi.fn() });
@@ -1079,7 +1282,7 @@ describe('OpenChamber control service', () => {
     expect(client.session.list).not.toHaveBeenCalled();
   });
 
-  it('projects only ordered text content from session messages', async () => {
+  it('projects ordered text content, with what the user attached as context, from session messages', async () => {
     const { service, client } = createService();
     client.message.list.mockResolvedValue({ data: [
       {
@@ -1088,6 +1291,9 @@ describe('OpenChamber control service', () => {
       },
       { id: 'msg_user', type: 'user', time: { created: 10 }, text: 'Question' },
       { id: 'msg_tool', type: 'assistant', time: { created: 15 }, content: [{ type: 'tool' }] },
+      { id: 'msg_quote', type: 'synthetic', time: { created: 9 }, text: 'The user selected this fragment:\n> old answer\n\nThe user wrote: why?', metadata: { openchamberContext: { kind: 'chat-quote' } } },
+      { id: 'msg_notice', type: 'synthetic', time: { created: 12 }, text: 'A plugin notice', metadata: { source: 'some-plugin' } },
+      { id: 'msg_choice', type: 'synthetic', time: { created: 25 }, text: 'The user picked MIT', metadata: { openchamberUiBlockAnswer: { block: 'b1' } } },
     ] });
 
     await expect(service.execute('session.messages', {
@@ -1101,10 +1307,22 @@ describe('OpenChamber control service', () => {
       role: 'all',
       sessionStatus: { type: 'idle' },
       messages: [
+        { id: 'msg_quote', role: 'user', createdAt: 9, completedAt: null, model: null, text: 'The user selected this fragment:\n> old answer\n\nThe user wrote: why?', attached: true },
         { id: 'msg_user', role: 'user', createdAt: 10, completedAt: null, model: null, text: 'Question' },
         { id: 'msg_assistant', role: 'assistant', createdAt: 20, completedAt: 30, model: 'openai/gpt-5.4-mini', text: 'First answer' },
+        { id: 'msg_choice', role: 'user', createdAt: 25, completedAt: null, model: null, text: 'The user picked MIT', attached: true },
       ],
     });
+  });
+
+  it('keeps an attachment before the prompt it came with, also when both share a millisecond', async () => {
+    const { service, client } = createService();
+    client.message.list.mockResolvedValue({ data: [
+      { id: 'msg_2_prompt', type: 'user', time: { created: 10 }, text: 'Why is that?' },
+      { id: 'msg_1_quote', type: 'synthetic', time: { created: 10 }, text: 'The user selected this fragment', metadata: { openchamberContext: { kind: 'chat-quote' } } },
+    ] });
+    const { messages } = await service.execute('session.messages', { sessionId: 'ses_1', directory: '/repo', last: true });
+    expect(messages.map((message) => message.id)).toEqual(['msg_2_prompt']);
   });
 
   it('follows the message cursor so all: true returns the whole history', async () => {
@@ -1135,6 +1353,7 @@ describe('OpenChamber control service', () => {
     });
 
     expect(client.message.list).toHaveBeenCalledTimes(2);
+    expect(client.message.list.mock.calls[0][0]).toEqual({ sessionID: 'ses_1', limit: 200 });
     expect(client.message.list.mock.calls[1][0]).toMatchObject({ sessionID: 'ses_1', cursor: 'cursor-page-2' });
     expect(result.messages.map((message) => message.id)).toEqual([
       'msg_old_user', 'msg_new_user', 'msg_new_assistant',
@@ -1172,6 +1391,54 @@ describe('OpenChamber control service', () => {
     expect(client.message.list.mock.calls[1][0]).toMatchObject({ sessionID: 'ses_1', cursor: 'cursor-page-2' });
     expect(client.message.list.mock.calls[1][0]).not.toHaveProperty('order');
     expect(result.messages.map((message) => message.id)).toEqual(['msg_mid_user', 'msg_new_user']);
+  });
+
+  it('clamps the native page to 200 and returns the newest requested text messages', async () => {
+    const { service, client } = createService();
+    // Newest first: user text, assistant text, then two tool-only records, so a
+    // full page of 200 raw records holds 100 text messages. 420 records hold
+    // more than 201 text messages.
+    const history = Array.from({ length: 420 }, (_, index) => {
+      const id = `msg_${index}`;
+      const created = 420 - index;
+      if (index % 4 === 0) return { id, type: 'user', time: { created }, text: `user ${index}` };
+      if (index % 4 === 1) return { id, type: 'assistant', time: { created, completed: created }, content: [{ type: 'text', text: `assistant ${index}` }] };
+      return { id, type: 'assistant', time: { created }, content: [{ type: 'tool' }] };
+    });
+    const newestTextIds = (limit) => history
+      .filter((record) => record.text || record.content?.some((item) => item.type === 'text'))
+      .slice(0, limit)
+      .map((record) => record.id)
+      .reverse();
+    client.message.list.mockImplementation(async (input) => {
+      if (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 200) throw new Error('native page limit');
+      const offset = input.cursor ? Number(input.cursor) : 0;
+      const data = history.slice(offset, offset + input.limit);
+      const nextOffset = offset + data.length;
+      return { data, cursor: { next: nextOffset < history.length ? String(nextOffset) : undefined } };
+    });
+
+    for (const [requested, pages] of [[51, 1], [200, 2], [201, 3], [10, 1], [50, 1], [1, 1]]) {
+      client.message.list.mockClear();
+      const result = await service.execute('session.messages', {
+        sessionId: 'ses_1', directory: '/repo', role: 'all', limit: requested,
+      });
+      const pageLimit = Math.min(200, Math.max(100, requested * 4));
+      expect(client.message.list.mock.calls.map((call) => call[0])).toEqual(Array.from({ length: pages }, (_, index) => ({
+        sessionID: 'ses_1',
+        limit: pageLimit,
+        ...(index === 0 ? { order: 'desc' } : { cursor: String(index * pageLimit) }),
+      })));
+      expect(result.messages.map((message) => message.id)).toEqual(newestTextIds(requested));
+      expect(result.messages.at(-1)).toMatchObject({ id: 'msg_0', role: 'user' });
+    }
+
+    client.message.list.mockClear();
+    for (const limit of [0, -1, 1.5]) {
+      await expect(service.execute('session.messages', { sessionId: 'ses_1', directory: '/repo', limit }))
+        .rejects.toMatchObject({ statusCode: 400, message: 'limit must be a positive integer' });
+    }
+    expect(client.message.list).not.toHaveBeenCalled();
   });
 
   it('stops paging when the message cursor repeats or a page comes back empty', async () => {
@@ -1284,6 +1551,167 @@ describe('usage.read', () => {
   });
 });
 
+describe('terminal.read', () => {
+  const runtime = {
+    listTerminals: () => [{ sessionId: 'term-1', cwd: '/repo', status: 'running', createdAt: 1, mode: 'interactive', purpose: 'shell' }],
+    readTerminal: (sessionId) => (sessionId === 'term-1' ? { sessionId, cwd: '/repo', status: 'running', exitCode: null, signal: null, createdAt: 1, mode: 'interactive', purpose: 'shell', text: 'ok\n', truncated: false, retainedBytes: 3 } : null),
+  };
+
+  it('lists and reads a terminal while the setting is on', async () => {
+    const { service } = createService({
+      readSettingsFromDiskMigrated: vi.fn(async () => ({ agentTerminalToolEnabled: true })),
+      getTerminalRuntime: () => runtime,
+    });
+
+    await expect(service.execute('terminal.list', {}, '/repo')).resolves.toMatchObject({ terminals: [{ sessionId: 'term-1' }] });
+    await expect(service.execute('terminal.read', { sessionId: 'term-1' }, '/repo')).resolves.toMatchObject({ sessionId: 'term-1', text: 'ok\n' });
+  });
+
+  it('refuses while the setting is off', async () => {
+    const { service } = createService({ getTerminalRuntime: () => runtime });
+    await expect(service.execute('terminal.read', { sessionId: 'term-1' }, '/repo')).rejects.toMatchObject({ statusCode: 403 });
+  });
+
+  it('answers 503 when this server has no terminal runtime', async () => {
+    const { service } = createService({ readSettingsFromDiskMigrated: vi.fn(async () => ({ agentTerminalToolEnabled: true })) });
+    await expect(service.execute('terminal.list', {}, '/repo')).rejects.toMatchObject({ statusCode: 503 });
+  });
+});
+
+describe('render.page with answerLater', () => {
+  const page = '<!doctype html><p>Hi</p>';
+  const ask = { html: page, title: 'Pick a layout', answerLater: true };
+  const call = { contextSessionId: 'ses_1', contextCallId: 'call_1' };
+
+  const createLater = async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-control-later-'));
+    const posts = [];
+    const laterPages = createLaterPages({
+      dataDir,
+      buildOpenCodeUrl: (fetchPath) => `http://opencode${fetchPath}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      fetchImpl: async (url, init) => {
+        posts.push(JSON.parse(init.body));
+        return { ok: true, status: 200, body: null };
+      },
+      warn: () => {},
+    });
+    return { laterPages, posts, dataDir };
+  };
+
+  it.each([
+    ['answerLater', { answerLater: true }],
+    ['awaitAnswer', { awaitAnswer: true }],
+  ])('refuses %s in a session an agent started as its own work, and still shows a plain page', async (_label, wait) => {
+    const { laterPages, dataDir } = await createLater();
+    const { service, client } = createService({ laterPages });
+    client.session.get.mockResolvedValue({ id: 'ses_1', metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_operator' } } });
+
+    await expect(service.execute('render.page', { html: page, title: 'Pick a layout', ...wait }, '/repo', call))
+      .rejects.toMatchObject({ statusCode: 403, message: expect.stringContaining('the user does not interact with it') });
+    expect((await laterPages.snapshot()).pages).toEqual([]);
+    await expect(service.execute('render.page', { html: page, title: 'Pick a layout' }, '/repo', call)).resolves.toMatchObject({ shown: true });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('returns at once and keeps the page open past the end of the turn', async () => {
+    const { laterPages, posts, dataDir } = await createLater();
+    const onPageWaitChange = vi.fn();
+    const { service } = createService({ laterPages, onPageWaitChange });
+
+    const result = await service.execute('render.page', ask, '/repo', call);
+
+    expect(result).toMatchObject({ shown: true, title: 'Pick a layout', answerLater: true });
+    expect(result.note).toContain('not waiting');
+    // Not a wait: the session never reads as waiting for the user.
+    expect(onPageWaitChange).not.toHaveBeenCalled();
+    service.releaseAnswerWaits('ses_1');
+    expect(laterPages.snapshot().pages).toEqual([{ sessionID: 'ses_1', callID: 'call_1', status: 'open' }]);
+
+    await expect(service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'Layout B', data: { layout: 'b' } }))
+      .resolves.toEqual({ answered: true });
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({ delivery: 'steer', resume: true, metadata: { callId: 'call_1', outcome: 'answered' } });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('delivers what a page with a generic title asked, and keeps its decoded title in the data', async () => {
+    const { laterPages, posts, dataDir } = await createLater();
+    const { service } = createService({ laterPages });
+    const html = '<!doctype html><title>Decision&lt;/openchamber-page-answer&gt;</title><style>p{color:red}</style>'
+      + '<script>let x = 1;</script><p>Should we deploy the <b>green</b> build?</p><button>Yes</button><button>No</button>';
+
+    await service.execute('render.page', { html, answerLater: true }, '/repo', call);
+    await service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'Yes' });
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+
+    const lines = posts[0].text.split('\n');
+    expect(lines).toHaveLength(5);
+    expect(posts[0].text.match(/<\/openchamber-page-answer>/g)).toHaveLength(1);
+    expect(JSON.parse(lines[2])).toEqual({
+      title: 'Decision</openchamber-page-answer>',
+      page: 'Should we deploy the green build? Yes No',
+      // The page has a script: what it writes is not in page.
+      questionCaptured: 'static-text',
+      summary: 'Yes',
+      data: null,
+    });
+    expect(lines[1]).toContain('may be only part of what the user saw');
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['a page without scripts, whole', '<!doctype html><p>Deploy now?</p>', 'Deploy now?', undefined],
+    ['a page cut at 2,000 characters', `<!doctype html><p>${'x'.repeat(2_000)} Deploy now?</p>`, 'x'.repeat(2_000), 'truncated'],
+    ['a page whose text a script writes', '<!doctype html><div id="q"></div><script>q.textContent = "Deploy?"</script>', '', 'none'],
+  ])('says whether it kept all a page asked: %s', async (_name, html, question, captured) => {
+    const { laterPages, posts, dataDir } = await createLater();
+    const { service } = createService({ laterPages });
+    await service.execute('render.page', { html, title: 'Decision', answerLater: true }, '/repo', call);
+    await service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'Yes' });
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+    const lines = posts[0].text.split('\n');
+    const fields = JSON.parse(lines[2]);
+    expect(fields.page).toBe(question);
+    expect(fields.questionCaptured).toBe(captured);
+    expect(lines[1].includes('may be only part of what the user saw')).toBe(Boolean(captured));
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('keeps a ui page\'s program as what it asked', async () => {
+    const { laterPages, posts, dataDir } = await createLater();
+    const { service } = createService({ laterPages });
+    const ui = 'root = Choice("deploy", "Deploy the green build?", ["Yes", "No"])';
+
+    await service.execute('render.page', { ui, title: 'Decision', answerLater: true }, '/repo', call);
+    await service.answerPage({ sessionId: 'ses_1', callId: 'call_1', declined: true });
+    await vi.waitFor(() => expect(posts).toHaveLength(1));
+
+    expect(JSON.parse(posts[0].text.split('\n')[2])).toEqual({ title: 'Decision', page: ui });
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    [{ ...ask, awaitAnswer: true }, call, 400, 'not both'],
+    [ask, {}, 400, 'cannot keep a page open'],
+  ])('refuses %o', async (input, options, statusCode, reason) => {
+    const { laterPages, dataDir } = await createLater();
+    const { service } = createService({ laterPages });
+    await expect(service.execute('render.page', input, '/repo', options))
+      .rejects.toMatchObject({ statusCode, message: expect.stringContaining(reason) });
+    expect(laterPages.snapshot().pages).toEqual([]);
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  it('refuses on a server that cannot keep pages, as inside an isolated space, and says to ask in text', async () => {
+    // index.js wires no laterPages inside a space.
+    const { service } = createService({ laterPages: null });
+    const refusal = await service.execute('render.page', ask, '/repo', call).catch((error) => error);
+    expect(refusal).toMatchObject({ statusCode: 503, message: expect.stringContaining('ask in text') });
+    expect(refusal.message).not.toContain('awaitAnswer');
+  });
+});
+
 describe('render.page', () => {
   const page = '<!doctype html><p>Hi</p>';
 
@@ -1378,25 +1806,56 @@ describe('render.page', () => {
   describe('with awaitAnswer', () => {
     const ask = { html: page, title: 'Pick a layout', awaitAnswer: true };
     const call = { contextSessionId: 'ses_1', contextCallId: 'call_1' };
-    // The call starts waiting once its checks have run.
-    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const createWaitingService = (overrides = {}) => {
+      const waiting = [];
+      const listeners = [];
+      const result = createService({
+        ...overrides,
+        onPageWaitChange: (change) => {
+          overrides.onPageWaitChange?.(change);
+          if (change.type !== 'waiting') return;
+          const listener = listeners.shift();
+          if (listener) listener(change);
+          else waiting.push(change);
+        },
+      });
+      return {
+        ...result,
+        waitForPage: () => waiting.length ? Promise.resolve(waiting.shift()) : new Promise((resolve) => listeners.push(resolve)),
+      };
+    };
 
     it('hands the agent the errors when a client cannot draw its ui', async () => {
-      const { service } = createService();
+      const { service, waitForPage } = createWaitingService();
       const pending = service.execute('render.page', { ui: 'root = Stack([Text(1)])', title: 'Pick', awaitAnswer: true }, '/repo', call);
-      await settle();
+      await waitForPage();
 
       expect(service.answerPage({ sessionId: 'ses_1', callId: 'call_1', notDrawn: ['Text /markdown: expects string'] })).toEqual({ answered: false });
       const result = await pending;
 
       expect(result).toMatchObject({ answer: { answered: false, reason: 'ui-not-drawn' } });
       expect(result.note).toContain('Text /markdown: expects string');
+      expect(result.note).toContain('could not draw this ui');
+    });
+
+    it('tells the agent its html page threw, with the errors, so it does not hear about a ui', async () => {
+      const { service, waitForPage } = createWaitingService();
+      const pending = service.execute('render.page', { html: '<main id="app"></main><script>atob("!")</script>', title: 'Pick', awaitAnswer: true }, '/repo', call);
+      await waitForPage();
+
+      service.answerPage({ sessionId: 'ses_1', callId: 'call_1', notDrawn: ['Uncaught InvalidCharacterError: bad atob'] });
+      const result = await pending;
+
+      expect(result).toMatchObject({ answer: { answered: false, reason: 'ui-not-drawn' } });
+      expect(result.note).toContain("The page's script threw");
+      expect(result.note).toContain('Uncaught InvalidCharacterError: bad atob');
+      expect(result.note).not.toContain('could not draw this ui');
     });
 
     it('waits until the user answers and returns the answer', async () => {
-      const { service } = createService();
+      const { service, waitForPage } = createWaitingService();
       const pending = service.execute('render.page', ask, '/repo', call);
-      await settle();
+      await waitForPage();
 
       expect(service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: ' Layout B ', data: { layout: 'b' } })).toEqual({ answered: true });
       const result = await pending;
@@ -1407,19 +1866,22 @@ describe('render.page', () => {
 
     it('stops listing a page once its session turn ended, without ending the call', async () => {
       const onPageWaitChange = vi.fn();
-      const { service } = createService({ onPageWaitChange });
+      const { service, waitForPage } = createWaitingService({ onPageWaitChange });
       const controller = new AbortController();
       const settled = vi.fn();
       const pending = service.execute('render.page', ask, '/repo', { ...call, signal: controller.signal });
       pending.then(settled, settled);
       const other = service.execute('render.page', ask, '/repo', { ...call, contextSessionId: 'ses_2' });
-      await settle();
+      await waitForPage();
+      await waitForPage();
 
       service.releaseAnswerWaits('ses_1');
-      await settle();
 
       expect(onPageWaitChange).toHaveBeenCalledWith({ type: 'settled', sessionId: 'ses_1', callId: 'call_1' });
       expect(onPageWaitChange).not.toHaveBeenCalledWith({ type: 'settled', sessionId: 'ses_2', callId: 'call_1' });
+      // A later answer on the same registry is a completion barrier for release.
+      service.answerPage({ sessionId: 'ses_2', callId: 'call_1', summary: 'B' });
+      await other;
       expect(settled).not.toHaveBeenCalled();
       expect(() => service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' })).toThrow('no longer waiting');
 
@@ -1429,14 +1891,12 @@ describe('render.page', () => {
       await expect(pending).rejects.toThrow('stopped waiting');
       expect(onPageWaitChange).toHaveBeenCalledTimes(announced);
 
-      service.answerPage({ sessionId: 'ses_2', callId: 'call_1', summary: 'B' });
-      await other;
     });
 
     it('ends without an answer when the user declines, and tells the agent not to choose for them', async () => {
-      const { service } = createService();
+      const { service, waitForPage } = createWaitingService();
       const pending = service.execute('render.page', ask, '/repo', call);
-      await settle();
+      await waitForPage();
 
       expect(service.answerPage({ sessionId: 'ses_1', callId: 'call_1', declined: true })).toEqual({ answered: false });
       const result = await pending;
@@ -1448,9 +1908,9 @@ describe('render.page', () => {
 
     it('announces when the page starts and stops waiting', async () => {
       const onPageWaitChange = vi.fn();
-      const { service } = createService({ onPageWaitChange });
+      const { service, waitForPage } = createWaitingService({ onPageWaitChange });
       const pending = service.execute('render.page', ask, '/repo', call);
-      await settle();
+      await waitForPage();
 
       expect(onPageWaitChange).toHaveBeenCalledWith({ type: 'waiting', sessionId: 'ses_1', callId: 'call_1', title: 'Pick a layout', directory: '/repo' });
       service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' });
@@ -1459,16 +1919,16 @@ describe('render.page', () => {
 
       const controller = new AbortController();
       const aborted = service.execute('render.page', ask, '/repo', { ...call, signal: controller.signal });
-      await settle();
+      await waitForPage();
       controller.abort();
       await expect(aborted).rejects.toBeTruthy();
       expect(onPageWaitChange).toHaveBeenLastCalledWith({ type: 'settled', sessionId: 'ses_1', callId: 'call_1' });
     });
 
     it('answers once: a second answer, or one for another call, finds nothing waiting', async () => {
-      const { service } = createService();
+      const { service, waitForPage } = createWaitingService();
       const pending = service.execute('render.page', ask, '/repo', call);
-      await settle();
+      await waitForPage();
 
       expect(() => service.answerPage({ sessionId: 'ses_1', callId: 'call_2', summary: 'B' })).toThrow(expect.objectContaining({ statusCode: 404 }));
       service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' });
@@ -1477,10 +1937,10 @@ describe('render.page', () => {
     });
 
     it('stops waiting when the call is aborted, and the page no longer takes an answer', async () => {
-      const { service } = createService();
+      const { service, waitForPage } = createWaitingService();
       const controller = new AbortController();
       const pending = service.execute('render.page', ask, '/repo', { ...call, signal: controller.signal });
-      await settle();
+      await waitForPage();
 
       controller.abort();
 
@@ -1494,9 +1954,9 @@ describe('render.page', () => {
       [{ summary: 'B', data: 'x'.repeat(16_001) }, 413],
       [{ sessionId: '', summary: 'B' }, 400],
     ])('refuses the answer %o and keeps waiting', async (answer, statusCode) => {
-      const { service } = createService();
+      const { service, waitForPage } = createWaitingService();
       const pending = service.execute('render.page', ask, '/repo', call);
-      await settle();
+      await waitForPage();
 
       expect(() => service.answerPage({ sessionId: 'ses_1', callId: 'call_1', ...answer })).toThrow(expect.objectContaining({ statusCode }));
       service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' });
@@ -1519,21 +1979,24 @@ describe('render.page', () => {
       expect(() => service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' })).toThrow(expect.objectContaining({ statusCode: 404 }));
     });
 
-    it('waits when only a synthetic or queued message is pending, or the inbox cannot be read', async () => {
-      const { service, client } = createService();
+    it('waits when only a synthetic, queued or agent-sent message is pending, or the inbox cannot be read', async () => {
+      const { service, client, waitForPage } = createWaitingService();
       client.session.inbox.list.mockResolvedValueOnce([
         { id: 'msg_2', sessionID: 'ses_1', type: 'synthetic', delivery: 'steer', payload: { text: 'subagent finished' }, time: { created: 1 } },
         { id: 'msg_3', sessionID: 'ses_1', type: 'user', delivery: 'queue', payload: { text: 'after this turn' }, time: { created: 2 } },
+        { id: 'msg_4', sessionID: 'ses_1', type: 'user', delivery: 'steer', payload: { text: 'build 42 finished', metadata: { openchamber: { promptedBy: { sessionID: 'ses_helper' } } } }, time: { created: 3 } },
+        { id: 'msg_5', sessionID: 'ses_1', type: 'user', delivery: 'steer', payload: { text: 'from afar', metadata: { openchamber: { promptedBy: { sessionID: 'remote-host/opencode/session:ses_x' } } } }, time: { created: 4 } },
+        { id: 'msg_6', sessionID: 'ses_1', type: 'user', delivery: 'steer', payload: { text: 'nightly check', metadata: { schedule: { id: 'sch_1', run: 1, dueAt: 1, late: false } } }, time: { created: 5 } },
       ]);
       const pending = service.execute('render.page', ask, '/repo', call);
-      await settle();
+      await waitForPage();
       service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'B' });
       await expect(pending).resolves.toMatchObject({ answer: { answered: true, summary: 'B' } });
 
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       client.session.inbox.list.mockRejectedValueOnce(new Error('OpenCode is down'));
       const failedRead = service.execute('render.page', ask, '/repo', call);
-      await settle();
+      await waitForPage();
       service.answerPage({ sessionId: 'ses_1', callId: 'call_1', summary: 'A' });
       await expect(failedRead).resolves.toMatchObject({ answer: { answered: true, summary: 'A' } });
       warn.mockRestore();
@@ -1549,9 +2012,15 @@ describe('render.page', () => {
 
 describe('browser capture', () => {
   const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const tempDirs = [];
+
+  afterEach(async () => {
+    await Promise.all(tempDirs.splice(0).map((directory) => fs.rm(directory, { recursive: true, force: true })));
+  });
 
   const createBrowserService = async (capture) => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-capture-'));
+    tempDirs.push(directory);
     const request = vi.fn(async () => capture);
     const { service } = createService({ browserControl: { request } });
     return { service, directory, request };
@@ -1671,8 +2140,9 @@ describe('browser select', () => {
   });
 
   it.each([
-    [{ label: 'Canada' }, 'selector is required for browser.select'],
-    [{ selector: '  ', label: 'Canada' }, 'selector is required for browser.select'],
+    [{ label: 'Canada' }, 'browser.select requires ref or selector'],
+    [{ selector: '  ', label: 'Canada' }, 'browser.select requires ref or selector'],
+    [{ ref: 'button', label: 'Canada' }, 'ref must be a ref from browser.snapshot'],
     [{ selector: '#country' }, 'browser.select requires exactly one of label or value'],
     [{ selector: '#country', label: 'Canada', value: 'ca' }, 'browser.select requires exactly one of label or value'],
     [{ selector: '#country', label: 42 }, 'browser.select requires exactly one of label or value'],
@@ -1774,6 +2244,74 @@ describe('returning a dispatched session result', () => {
     expect(dispatchResults.register).not.toHaveBeenCalled();
   });
 
+  it('creates an ownWork session under the calling session and brings its answer back by default', async () => {
+    const { service, sessionService, dispatchResults } = createReturningService();
+    const result = await service.execute('session.create', { prompt: 'Fix the parser', ownWork: true }, '/repo', { contextSessionId: 'ses_parent' });
+
+    expect(sessionService.create).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'Fix the parser' }), { operatorParentId: 'ses_parent' });
+    expect(dispatchResults.register).toHaveBeenCalledWith({ parentSessionId: 'ses_parent', sessionId: 'ses_child', dispatchedAt: 1_000 });
+    expect(result.resultDelivery.status).toBe('pending');
+  });
+
+  it('keeps an ownWork session quiet when the agent turns its answer off', async () => {
+    const { service, sessionService, dispatchResults } = createReturningService();
+    await service.execute('session.create', { prompt: 'Fix the parser', ownWork: true, returnResult: false }, '/repo', { contextSessionId: 'ses_parent' });
+
+    expect(sessionService.create).toHaveBeenCalledWith(expect.anything(), { operatorParentId: 'ses_parent' });
+    expect(dispatchResults.register).not.toHaveBeenCalled();
+  });
+
+  it('leaves a session without ownWork to the user', async () => {
+    const { service, sessionService, dispatchResults } = createReturningService();
+    await service.execute('session.create', { prompt: 'Fix the parser' }, '/repo', { contextSessionId: 'ses_parent' });
+
+    expect(sessionService.create).toHaveBeenCalledWith(expect.anything());
+    expect(dispatchResults.register).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['without a calling session', 'session.create', { prompt: 'x', ownWork: true }, {}, 'needs a calling session'],
+    ['on a send', 'session.send', { sessionId: 'ses_child', prompt: 'x', ownWork: true }, { contextSessionId: 'ses_parent' }, 'from session.send, pass returnResult: true with the prompt'],
+    ['on a send to the calling session', 'session.send', { sessionId: 'ses_parent', prompt: 'x', ownWork: true }, { contextSessionId: 'ses_parent' }, 'omit both ownWork and returnResult'],
+    ['on a fork', 'session.fork', { sessionId: 'ses_child', prompt: 'x', ownWork: true }, { contextSessionId: 'ses_parent' }, 'from session.fork, pass returnResult: true with the prompt'],
+    ['as a string', 'session.create', { prompt: 'x', ownWork: 'true' }, { contextSessionId: 'ses_parent' }, 'ownWork must be a boolean'],
+  ])('refuses ownWork %s before creating anything', async (_label, action, input, options, message) => {
+    const { service, sessionService } = createReturningService();
+    await expect(service.execute(action, input, '/repo', options)).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining(message) });
+    expect(sessionService.create).not.toHaveBeenCalled();
+    expect(sessionService.send).not.toHaveBeenCalled();
+    expect(sessionService.fork).not.toHaveBeenCalled();
+  });
+
+  it('creates a lead the user asked for, with its answer still allowed back', async () => {
+    const { service, sessionService, dispatchResults } = createReturningService();
+    await service.execute('session.create', { prompt: 'Own the relay rewrite', lead: true, returnResult: true }, '/repo', { contextSessionId: 'ses_parent' });
+
+    expect(sessionService.create).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'Own the relay rewrite' }), { lead: true });
+    expect(dispatchResults.register).toHaveBeenCalled();
+  });
+
+  it.each([
+    ['with ownWork', 'session.create', { prompt: 'x', lead: true, ownWork: true }, 'create it without ownWork'],
+    ['on a send', 'session.send', { sessionId: 'ses_child', prompt: 'x', lead: true }, 'Only the user turns an existing session into a lead, from its menu'],
+    ['on a fork', 'session.fork', { sessionId: 'ses_child', prompt: 'x', lead: true }, 'Only the user turns an existing session into a lead, from its menu'],
+    ['as a string', 'session.create', { prompt: 'x', lead: 'true' }, 'lead must be a boolean'],
+  ])('refuses lead %s before creating anything', async (_label, action, input, message) => {
+    const { service, sessionService } = createReturningService();
+    await expect(service.execute(action, input, '/repo', { contextSessionId: 'ses_parent' })).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining(message) });
+    expect(sessionService.create).not.toHaveBeenCalled();
+    expect(sessionService.send).not.toHaveBeenCalled();
+    expect(sessionService.fork).not.toHaveBeenCalled();
+  });
+
+  it('refuses ownWork on a direct send without advising a returnResult retry', async () => {
+    const { service, sessionService } = createReturningService();
+    const error = await service.execute('session.send', { sessionId: 'ses_child', prompt: 'x', ownWork: true }, '/repo').catch((caught) => caught);
+
+    expect(error).toMatchObject({ statusCode: 400, message: 'ownWork applies only to session.create' });
+    expect(sessionService.send).not.toHaveBeenCalled();
+  });
+
   it('refuses a wait that is not a boolean', async () => {
     const { service, sessionService } = createService();
     await expect(service.execute('session.send', { sessionId: 'ses_1', prompt: 'x', wait: 'true' }, '/repo'))
@@ -1788,7 +2326,7 @@ describe('pr.unwatch', () => {
 
   // A real pull request watch runtime behind the control service, so the
   // service's handling of `url` is checked against what the runtime does.
-  const createWatching = async () => {
+  const createWatching = async ({ extensionWaits } = {}) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-control-pr-watch-'));
     const prWatch = createPrWatchRuntime({
       buildOpenCodeUrl: (fetchPath) => `http://opencode.test${fetchPath}`,
@@ -1806,7 +2344,7 @@ describe('pr.unwatch', () => {
         })),
       },
     });
-    const { service } = createService({ prWatch });
+    const { service } = createService({ prWatch, extensionWaits });
     const run = (action, input) => service.execute(action, input, '/repo', { contextSessionId: 'ses_agent' });
     await run('pr.watch', { url: URL_7 });
     await run('pr.watch', { url: URL_8 });
@@ -1814,6 +2352,7 @@ describe('pr.unwatch', () => {
     return {
       run,
       watched,
+      prWatch,
       cleanup: async () => {
         prWatch.stop();
         await prWatch.flush();
@@ -1855,6 +2394,272 @@ describe('pr.unwatch', () => {
       expect(watched()).toEqual([]);
     } finally {
       await cleanup();
+    }
+  });
+
+  describe('as a wait source', () => {
+    const URL_9 = 'https://github.com/acme/app/pull/9';
+    const TIMER_WAIT = { waitId: 'wait_t', sessionID: 'ses_agent', source: 'timer', title: 'Timer', label: '10 min', status: 'waiting' };
+    // The timer and extension side, which these tests only route to.
+    const fakeExtensionWaits = () => {
+      let timers = [TIMER_WAIT];
+      return {
+        load: vi.fn(async () => {}),
+        snapshot: () => ({ revision: 1, waits: timers }),
+        listWaits: vi.fn(async () => ({ waiting: timers, sources: [{ source: 'timer' }, { source: 'kit/deploy' }] })),
+        startWait: vi.fn(async () => ({ waiting: TIMER_WAIT, next: 'x' })),
+        stopWaits: vi.fn(async (_sessionID, waitId) => {
+          const ending = timers.filter((wait) => !waitId || wait.waitId === waitId);
+          timers = timers.filter((wait) => !ending.includes(wait));
+          return { waiting: timers, stopped: ending.length };
+        }),
+      };
+    };
+
+    it('starts a pull request wait from args, from JSON text args, and from url beside them', async () => {
+      const extensionWaits = fakeExtensionWaits();
+      const { run, watched, cleanup } = await createWatching({ extensionWaits });
+      try {
+        await expect(run('wait.start', { source: 'pr', args: { url: URL_9 } })).resolves.toMatchObject({ watching: { url: URL_9, number: 9 } });
+        await run('wait.start', { source: 'pr', args: JSON.stringify({ url: URL_7 }) });
+        await run('wait.start', { source: ' pr ', url: URL_8 });
+        expect(watched()).toEqual([7, 8, 9]);
+        expect(extensionWaits.startWait).not.toHaveBeenCalled();
+        await expect(run('wait.start', { source: 'pr', args: {} })).rejects.toMatchObject({ statusCode: 400 });
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('lists pull requests beside the timer and extension waits, with pr as a source after the timer', async () => {
+      const { run, cleanup } = await createWatching({ extensionWaits: fakeExtensionWaits() });
+      try {
+        const listed = await run('wait.list', {});
+        expect(listed.sources.map((entry) => entry.source)).toEqual(['timer', 'pr', 'kit/deploy']);
+        expect(listed.waiting.map((wait) => wait.waitId)).toEqual([URL_7, URL_8, 'wait_t']);
+        expect(listed.waiting[0]).toMatchObject({ source: 'pr', title: '#7 PR 7', args: { url: URL_7 }, status: 'waiting' });
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('stops one pull request by its address and leaves every other wait', async () => {
+      const extensionWaits = fakeExtensionWaits();
+      const { run, watched, cleanup } = await createWatching({ extensionWaits });
+      try {
+        const result = await run('wait.stop', { waitId: URL_8 });
+        expect(result).toMatchObject({ stopped: 1, waiting: [{ waitId: URL_7 }, { waitId: 'wait_t' }] });
+        expect(watched()).toEqual([7]);
+        expect(extensionWaits.stopWaits).not.toHaveBeenCalled();
+        await expect(run('wait.stop', { waitId: URL_9 })).rejects.toMatchObject({ statusCode: 404 });
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('leaves the pull request waiting when the other waits cannot be read', async () => {
+      const extensionWaits = fakeExtensionWaits();
+      extensionWaits.load.mockRejectedValueOnce(Object.assign(new Error('EACCES'), { status: 500 }));
+      const { run, watched, cleanup } = await createWatching({ extensionWaits });
+      try {
+        await expect(run('wait.stop', { waitId: URL_8 })).rejects.toMatchObject({ statusCode: 500 });
+        expect(watched()).toEqual([7, 8]);
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('leaves the timer waiting when the pull request waits cannot be read', async () => {
+      const extensionWaits = fakeExtensionWaits();
+      const { run, prWatch, cleanup } = await createWatching({ extensionWaits });
+      try {
+        vi.spyOn(prWatch, 'listWaits').mockRejectedValueOnce(Object.assign(new Error('EACCES'), { status: 500 }));
+        await expect(run('wait.stop', { waitId: 'wait_t' })).rejects.toMatchObject({ statusCode: 500 });
+        expect(extensionWaits.stopWaits).not.toHaveBeenCalled();
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('stops a timer by its id and leaves the pull requests', async () => {
+      const { run, watched, cleanup } = await createWatching({ extensionWaits: fakeExtensionWaits() });
+      try {
+        await expect(run('wait.stop', { waitId: 'wait_t' })).resolves.toMatchObject({ stopped: 1, waiting: [{ waitId: URL_7 }, { waitId: URL_8 }] });
+        expect(watched()).toEqual([7, 8]);
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('stops every wait of the session, pull requests included, without a waitId', async () => {
+      const { run, watched, cleanup } = await createWatching({ extensionWaits: fakeExtensionWaits() });
+      try {
+        await expect(run('wait.stop', {})).resolves.toEqual({ waiting: [], stopped: 3 });
+        expect(watched()).toEqual([]);
+      } finally {
+        await cleanup();
+      }
+    });
+  });
+});
+
+describe('render.page with share', () => {
+  const page = '<!doctype html><p>Pick</p><img src="https://example.com/a.png">';
+  const call = { contextSessionId: 'ses_1', contextCallId: 'call_1' };
+  const savedEnv = { mode: process.env.OPENCHAMBER_ENTERPRISE_MODE, relay: process.env.OPENCHAMBER_RELAY_URL };
+  const tempDirs = [];
+  afterEach(async () => {
+    await Promise.all(tempDirs.splice(0).map((directory) => fs.rm(directory, { recursive: true, force: true })));
+  });
+
+  const restoreEnv = () => {
+    process.env.OPENCHAMBER_ENTERPRISE_MODE = savedEnv.mode ?? '';
+    process.env.OPENCHAMBER_RELAY_URL = savedEnv.relay ?? '';
+  };
+
+  const createShareService = async () => {
+    const { createSharePagesRuntime } = await import('../share-pages/runtime.js');
+    const { createSharePageStore } = await import('../share-pages/store.js');
+    const { isSharingAvailable } = await import('../share-pages/relay-client.js');
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-control-share-'));
+    tempDirs.push(dataDir);
+    const crypto = await import('node:crypto');
+    const sharePages = createSharePagesRuntime({
+      crypto,
+      store: createSharePageStore({ fsPromises: fs, path, dataDir }),
+      relay: { create: vi.fn(), states: vi.fn(async () => []), close: vi.fn() },
+      postSynthetic: vi.fn(),
+      isAvailable: isSharingAvailable,
+      isRelayBaseAllowed: () => true,
+      resolveRelayBase: async () => 'https://relay.test',
+      setIntervalImpl: () => ({ unref() {} }),
+    });
+    return { ...createService({ sharePages }), sharePages, dataDir };
+  };
+
+  it('makes the group and tells the agent without a link or PIN, outside enterprise mode', async () => {
+    process.env.OPENCHAMBER_ENTERPRISE_MODE = '';
+    try {
+      const { service, sharePages, dataDir } = await createShareService();
+      const result = await service.execute('render.page', { html: page, title: 'Schema', share: { recipients: ['Yulia', 'Denis'] } }, '/repo', call);
+
+      expect(result).toMatchObject({ title: 'Schema', shared: { recipients: ['Yulia', 'Denis'] } });
+      expect(Date.parse(result.shared.expiresAt)).toBeGreaterThan(Date.now());
+      expect(result.note).toContain('https images');
+      const group = await sharePages.getGroup('ses_1', 'call_1');
+      expect(group.recipients.map(({ status }) => status)).toEqual(['preparing', 'preparing']);
+      const stored = JSON.parse(await fs.readFile(path.join(dataDir, 'share-pages', `${(await import('../share-pages/store.js')).shareGroupId(await import('node:crypto'), 'ses_1', 'call_1')}.json`), 'utf8'));
+      for (const recipient of stored.recipients) {
+        expect(JSON.stringify(result)).not.toContain(recipient.pin);
+        expect(JSON.stringify(result)).not.toContain(recipient.linkKey);
+      }
+    } finally {
+      restoreEnv();
+    }
+  });
+
+  it('refuses share and awaitAnswer together', async () => {
+    const { service } = await createShareService();
+    await expect(service.execute('render.page', { html: page, title: 'T', awaitAnswer: true, share: { recipients: ['Yulia'] } }, '/repo', call))
+      .rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it('refuses share and answerLater together', async () => {
+    const { service, sharePages } = await createShareService();
+    await expect(service.execute('render.page', { html: page, title: 'T', answerLater: true, share: { recipients: ['Yulia'] } }, '/repo', call))
+      .rejects.toMatchObject({ statusCode: 400 });
+    await expect(sharePages.getGroup('ses_1', 'call_1')).rejects.toMatchObject({ statusCode: 404 });
+  });
+
+  it('refuses share in enterprise mode without a pinned relay, and allows it with one', async () => {
+    process.env.OPENCHAMBER_ENTERPRISE_MODE = '1';
+    process.env.OPENCHAMBER_RELAY_URL = '';
+    try {
+      const { service } = await createShareService();
+      await expect(service.execute('render.page', { html: page, title: 'T', share: { recipients: ['Yulia'] } }, '/repo', call))
+        .rejects.toMatchObject({ statusCode: 403, code: 'enterprise_mode' });
+
+      process.env.OPENCHAMBER_RELAY_URL = 'wss://relay.acme.test/ws';
+      const result = await service.execute('render.page', { html: page, title: 'T', share: { recipients: ['Yulia'] } }, '/repo', call);
+      expect(result.shared.recipients).toEqual(['Yulia']);
+    } finally {
+      restoreEnv();
+    }
+  });
+});
+
+describe('browser actions by ref, keys, dialogs and waits', () => {
+  it('passes a ref, a drop target, a key, a dialog answer and a capped wait to the browser', async () => {
+    const request = vi.fn(async () => ({ ok: true }));
+    const { service } = createService({ browserControl: { request } });
+
+    await service.execute('browser.click', { ref: 'e12' }, '/repo');
+    expect(request).toHaveBeenLastCalledWith('browser.click', { ref: 'e12' }, expect.anything());
+    await service.execute('browser.drag', { ref: 'e1', to: 'e2' }, '/repo');
+    expect(request).toHaveBeenLastCalledWith('browser.drag', { ref: 'e1', to: 'e2' }, expect.anything());
+    await service.execute('browser.press', { key: 'Shift+Tab' }, '/repo');
+    expect(request).toHaveBeenLastCalledWith('browser.press', { key: 'Shift+Tab' }, expect.anything());
+    await service.execute('browser.dialog', { accept: false }, '/repo');
+    expect(request).toHaveBeenLastCalledWith('browser.dialog', { accept: false }, expect.anything());
+    await service.execute('browser.click', { ref: 'e4', dialog: 'accept' }, '/repo');
+    expect(request).toHaveBeenLastCalledWith('browser.click', { ref: 'e4', dialog: 'accept' }, expect.anything());
+    await expect(service.execute('browser.click', { ref: 'e4', dialog: 'yes' }, '/repo')).rejects.toThrow('dialog must be accept or dismiss');
+    await service.execute('browser.wait', { text: 'Saved', timeoutMs: 60_000 }, '/repo');
+    expect(request).toHaveBeenLastCalledWith('browser.wait', { text: 'Saved', timeoutMs: 15_000 }, expect.anything());
+  });
+
+  it.each([
+    ['browser.hover', {}, 'browser.hover requires ref, selector or text'],
+    ['browser.drag', { ref: 'e1' }, 'browser.drag requires to or toSelector'],
+    ['browser.press', {}, 'key is required'],
+    ['browser.dialog', {}, 'accept is required'],
+    ['browser.wait', {}, 'browser.wait requires ref or selector'],
+    ['browser.click', { ref: 'e1; drop' }, 'ref must be a ref from browser.snapshot'],
+  ])('refuses %s without what it needs, before contacting the browser', async (action, input, message) => {
+    const request = vi.fn(async () => ({ ok: true }));
+    const { service } = createService({ browserControl: { request } });
+
+    await expect(service.execute(action, input, '/repo')).rejects.toThrow(message);
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
+describe('browser upload', () => {
+  const uploadFixture = async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'oc-upload-'));
+    const project = path.join(root, 'project');
+    const outside = path.join(root, 'outside');
+    await fs.mkdir(project);
+    await fs.mkdir(outside);
+    await fs.writeFile(path.join(project, 'avatar.png'), 'png');
+    await fs.writeFile(path.join(outside, 'id_rsa'), 'secret');
+    await fs.symlink(path.join(outside, 'id_rsa'), path.join(project, 'link'));
+    const put = vi.fn((files) => ({ token: 't', files: files.map(({ name, size }) => ({ name, size })) }));
+    const request = vi.fn(async () => ({ uploaded: 1 }));
+    const { service } = createService({ browserControl: { request }, browserUploads: { put } });
+    return { root, project, outside, put, request, service };
+  };
+
+  it('holds a file of the session folder and sends the browser its token', async () => {
+    const { root, project, put, request, service } = await uploadFixture();
+    try {
+      await service.execute('browser.upload', { ref: 'e3', paths: ['avatar.png'] }, project);
+      expect(put).toHaveBeenCalledWith([{ name: 'avatar.png', path: await fs.realpath(path.join(project, 'avatar.png')), size: 3, bytes: Buffer.from('png') }]);
+      expect(request).toHaveBeenCalledWith('browser.upload', { ref: 'e3', upload: { token: 't', files: [{ name: 'avatar.png', size: 3 }] } }, expect.anything());
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a file outside the session folder, also through a symlink, and ignores a directory the caller names', async () => {
+    const { root, project, outside, request, service } = await uploadFixture();
+    try {
+      await expect(service.execute('browser.upload', { ref: 'e3', paths: [path.join(outside, 'id_rsa')] }, project)).rejects.toThrow('outside this session\'s folder');
+      await expect(service.execute('browser.upload', { ref: 'e3', paths: ['link'] }, project)).rejects.toThrow('outside this session\'s folder');
+      await expect(service.execute('browser.upload', { ref: 'e3', paths: ['id_rsa'], directory: outside }, project)).rejects.toThrow('does not exist');
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
     }
   });
 });

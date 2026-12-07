@@ -35,6 +35,8 @@ describe('turn telemetry', () => {
     expect(formatTelemetryDuration(2796044)).toBe('46m 36s');
     expect(formatTelemetryDuration(119_600)).toBe('2m 0s');
     expect(formatTelemetryDuration(84600)).toBe('1m 25s');
+    expect(formatTelemetryDuration(3_600_000)).toBe('1h');
+    expect(formatTelemetryDuration(3_930_000)).toBe('1h 5m');
     expect(formatTelemetryTokens(0)).toBe('0');
     expect(formatTelemetryTokens(500)).toBe('500');
     expect(formatTelemetryTokens(1234)).toBe('1.2K');
@@ -53,7 +55,25 @@ describe('turn telemetry', () => {
     const stats = getLatestCompletedTurnStats(records);
     expect(stats).toEqual({ stepsCount: 2, lastAssistantMessageId: 'a2', previousTurn: false, elapsedDurationMs: 24000, totalToolDurationMs: 3000,
       totalLlmDurationMs: 10000, outputTokens: 300, reasoningTokens: 300, totalGeneratedTokens: 600,
-      inputTokens: 2500, cost: 0.015, tokensPerSecond: 60, responseTokensPerSecond: null, avgTtftMs: 1000, cacheHitPercent: 44 });
+      inputTokens: 2500, cost: 0.015, tokensPerSecond: 60, responseTokensPerSecond: null, avgTtftMs: 1000, avgFirstOutputMs: null, cacheHitPercent: 44 });
+  });
+
+  test('first output averages OpenCode\'s recorded first output across steps, a tool-first step included', () => {
+    // A step that opens with a tool call has no text start for TTFT, but
+    // OpenCode still records its first output.
+    const records = turn(assistant({ time: { created: 1000, firstToken: 1400, completed: 5000 } }), [text(1000), tool(1400, 4000)]);
+    records.push({ info: assistant({ id: 'a2', time: { created: 6000, firstToken: 6200, completed: 7000 } }), parts: [] });
+    const stats = getLatestCompletedTurnStats(records);
+    expect(stats?.avgFirstOutputMs).toBe(300);
+    expect(stats?.avgTtftMs).toBeNull();
+  });
+
+  test('first output is hidden when a step has no record of it or the record is outside the step', () => {
+    const missing = [...turn(assistant({ time: { created: 1000, firstToken: 1400, completed: 5000 } }))];
+    missing.push({ info: assistant({ id: 'a2', time: { created: 6000, completed: 7000 } }), parts: [] });
+    expect(getLatestCompletedTurnStats(missing)?.avgFirstOutputMs).toBeNull();
+    expect(getLatestCompletedTurnStats(turn(assistant({ time: { created: 1000, firstToken: 900, completed: 5000 } })))?.avgFirstOutputMs).toBeNull();
+    expect(getLatestCompletedTurnStats(turn(assistant({ time: { created: 1000, firstToken: 6000, completed: 5000 } })))?.avgFirstOutputMs).toBeNull();
   });
 
   test('omits elapsed time when turn boundary timestamps are invalid', () => {

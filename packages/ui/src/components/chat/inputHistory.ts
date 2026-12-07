@@ -24,6 +24,14 @@ type BuildHistorySubmissionsArgs = {
   includeComposer: boolean;
 };
 
+type BuildComposerHistoryValuesArgs = {
+  inputMode: 'normal' | 'shell';
+  scope: InputHistoryScope;
+  prompts: readonly TranscriptPrompt[];
+  commands: readonly TranscriptPrompt[];
+  entries: readonly InputHistoryEntry[];
+};
+
 export function buildChatInputHistorySubmissions({
   inputMode,
   queuedMessages,
@@ -42,6 +50,19 @@ export function buildChatInputHistorySubmissions({
   }
 
   return submissions.length > 0 ? submissions : undefined;
+}
+
+export function buildComposerHistoryValues({
+  inputMode,
+  scope,
+  prompts,
+  commands,
+  entries,
+}: BuildComposerHistoryValuesArgs): Array<MessageHistoryValue<AttachedFile>> {
+  if (inputMode === 'shell') return commands.map((command) => ({ text: command.text, attachments: [] }));
+  return scope === 'session'
+    ? mergeSessionInputHistory(prompts, entries)
+    : mapInputHistoryEntriesToValues(entries);
 }
 
 function materializeHistoryAttachment(attachment: InputHistoryAttachment): AttachedFile | null {
@@ -88,12 +109,6 @@ export function mapInputHistoryEntriesToValues(
   }));
 }
 
-/**
- * Session-scoped recall: the visible transcript's prompts (so sessions older
- * than the persisted store still recall) merged with the persisted bucket
- * (attachments, and prompts a revert hid from the transcript), oldest first.
- * A prompt present in both collapses to the persisted entry.
- */
 export function mergeSessionInputHistory(
   transcript: readonly TranscriptPrompt[],
   entries: readonly InputHistoryEntry[],
@@ -104,7 +119,6 @@ export function mergeSessionInputHistory(
       .filter((prompt) => !persistedTexts.has(prompt.text))
       .map((prompt) => ({ at: prompt.createdAt, value: { text: prompt.text, attachments: [] } })),
     ...mapInputHistoryEntriesToValues(entries)
-      // submittedAt is milliseconds × 1000 plus a sequence number.
       .map((value, index) => ({ at: Math.floor(entries[index]!.submittedAt / 1000), value })),
   ];
   return timed.sort((left, right) => left.at - right.at).map((item) => item.value);

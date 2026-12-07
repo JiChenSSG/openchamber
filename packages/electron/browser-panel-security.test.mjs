@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  applyBrowserPanelUserAgent,
   browserPanelPermissionAuditDetails,
   browserPanelWindowOpenTarget,
+  electronUserAgent,
+  keepCameraFromAppWindows,
   plainChromeUserAgent,
   shouldAllowBrowserPanelCertificateError,
   shouldAllowBrowserPanelPermission,
@@ -15,6 +18,14 @@ test('opens a scripted popup as a window, so a sign-in can post back to its open
     disposition: 'new-window',
     hasPostBody: false,
   }), 'popup');
+});
+
+test('opens a scripted popup in a tab the agent can drive while an agent acts on the page', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com/result', disposition: 'new-window', hasPostBody: false, agentActing: true }), 'agent-tab');
+});
+
+test('keeps a form posted into a popup a window while an agent acts, since a tab could only repeat it as a GET', () => {
+  assert.equal(browserPanelWindowOpenTarget({ url: 'https://example.com/submit', disposition: 'new-window', hasPostBody: true, agentActing: true }), 'popup');
 });
 
 test('opens a link meant for a new tab in a panel tab, in front or behind as asked', () => {
@@ -93,6 +104,32 @@ test('keeps device permissions denied and redacts request data from audit logs',
   assert.equal(JSON.stringify(auditDetails).includes(fixture), false);
 });
 
+test('app windows get no camera and keep the microphone and other permissions', () => {
+  const handlers = {};
+  const logged = [];
+  keepCameraFromAppWindows({
+    session: {
+      setPermissionRequestHandler: (handler) => { handlers.request = handler; },
+      setPermissionCheckHandler: (handler) => { handlers.check = handler; },
+    },
+    log: { info: (line) => logged.push(line) },
+  });
+  const request = (permission, details) => {
+    let answer;
+    handlers.request(null, permission, (value) => { answer = value; }, details);
+    return answer;
+  };
+
+  assert.equal(request('media', { mediaTypes: ['video'] }), false);
+  assert.equal(request('media', { mediaTypes: ['audio', 'video'] }), false);
+  assert.equal(request('media', { mediaTypes: ['audio'] }), true);
+  assert.equal(request('notifications', {}), true);
+  assert.equal(handlers.check(null, 'media', 'app://ui', { mediaType: 'video' }), false);
+  assert.equal(handlers.check(null, 'media', 'app://ui', { mediaType: 'audio' }), true);
+  assert.equal(handlers.check(null, 'clipboard-sanitized-write', 'app://ui', {}), true);
+  assert.equal(logged.length, 2);
+});
+
 test('allows untrusted certificate authorities for loopback HTTPS pages', () => {
   for (const url of [
     'https://localhost:58580/',
@@ -139,4 +176,27 @@ test('plainChromeUserAgent drops the app and Electron tokens', () => {
   const chrome = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
   assert.equal(plainChromeUserAgent(chrome), chrome);
   assert.equal(plainChromeUserAgent(electronDefault.replace('openflow/2.7.1', 'OpenChamber/2.7.1')), plainChromeUserAgent(electronDefault));
+});
+
+test('electronUserAgent names Electron once, where its default agent does', () => {
+  const plain = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Safari/537.36';
+  const expected = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Electron/38.1.0 Safari/537.36';
+  assert.equal(electronUserAgent(plain, '38.1.0'), expected);
+  assert.equal(electronUserAgent(expected, '38.1.0'), expected);
+});
+
+test('Google sign-in gets one user agent that names Electron, other hosts the plain one', () => {
+  const plain = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.7339.41 Safari/537.36';
+  let sessionUserAgent = plain.replace(' Safari/', ' Electron/38.1.0 Safari/');
+  let listener = null;
+  applyBrowserPanelUserAgent({
+    getUserAgent: () => sessionUserAgent,
+    setUserAgent: (value) => { sessionUserAgent = value; },
+    webRequest: { onBeforeSendHeaders: (filter, handler) => { listener = { filter, handler }; } },
+  }, '38.1.0');
+  assert.equal(sessionUserAgent, plain);
+  assert.deepEqual(listener.filter.urls, ['https://accounts.google.com/*', 'https://accounts.youtube.com/*']);
+  let sent = null;
+  listener.handler({ requestHeaders: { Accept: '*/*', 'user-agent': plain } }, (answer) => { sent = answer.requestHeaders; });
+  assert.deepEqual(sent, { Accept: '*/*', 'User-Agent': electronUserAgent(plain, '38.1.0') });
 });

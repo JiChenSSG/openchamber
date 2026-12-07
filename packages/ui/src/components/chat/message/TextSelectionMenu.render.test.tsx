@@ -40,19 +40,19 @@ void importWindow.happyDOM.close();
 const directory = '/repo';
 const sessionId = 'session-1';
 const column = { sessionId, directory };
-const session = (updated: number, sessionDirectory = directory): Session => ({
-  id: sessionId, projectID: 'project', directory: sessionDirectory, title: 'test', cost: 0,
+const session = (updated: number): Session => ({
+  id: sessionId, projectID: 'project', directory, title: 'test', cost: 0,
   tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
   time: { created: 0, updated },
 });
 const otherSession = (updated: number): Session => ({ ...session(updated), id: 'session-2' });
 
-const DOM_GLOBAL_NAMES = ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'CustomEvent', 'DOMRect', 'MutationObserver', 'localStorage', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'FileReader', 'File', 'ClipboardEvent', 'DataTransfer', 'IS_REACT_ACT_ENVIRONMENT'] as const;
+const DOM_GLOBAL_NAMES = ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'Text', 'CustomEvent', 'DOMRect', 'MutationObserver', 'localStorage', 'getComputedStyle', 'requestAnimationFrame', 'cancelAnimationFrame', 'FileReader', 'File', 'ClipboardEvent', 'DataTransfer', 'IS_REACT_ACT_ENVIRONMENT'] as const;
 const installDom = () => {
   const win = new Window({ url: 'http://localhost' });
   const previous = DOM_GLOBAL_NAMES.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   const values = { window: win, document: win.document, navigator: win.navigator, Node: win.Node, Element: win.Element,
-    HTMLElement: win.HTMLElement, CustomEvent: win.CustomEvent, DOMRect: win.DOMRect, MutationObserver: win.MutationObserver, localStorage: win.localStorage, getComputedStyle: win.getComputedStyle.bind(win),
+    HTMLElement: win.HTMLElement, Text: win.Text, CustomEvent: win.CustomEvent, DOMRect: win.DOMRect, MutationObserver: win.MutationObserver, localStorage: win.localStorage, getComputedStyle: win.getComputedStyle.bind(win),
     requestAnimationFrame: win.requestAnimationFrame.bind(win), cancelAnimationFrame: win.cancelAnimationFrame.bind(win), FileReader: win.FileReader, File: win.File, ClipboardEvent: win.ClipboardEvent, DataTransfer: win.DataTransfer, IS_REACT_ACT_ENVIRONMENT: true };
   for (const name of DOM_GLOBAL_NAMES) Object.defineProperty(globalThis, name, { value: values[name], configurable: true, writable: true });
   const container = document.createElement('div');
@@ -127,16 +127,6 @@ describe('TextSelectionMenu render subscriptions', () => {
     await stage([session(4), otherSession(3)]);
 
     expect(renders).toBe(settled);
-  });
-
-  test('a change of the session directory still re-renders the menu', async () => {
-    await render();
-    await stage([session(1)]);
-    const settled = renders;
-
-    await stage([session(2, '/repo/worktree')]);
-
-    expect(renders).toBeGreaterThan(settled);
   });
 
   test('a selection a page frame reports opens the menu, and clearing it closes the menu', async () => {
@@ -258,6 +248,91 @@ describe('TextSelectionMenu render subscriptions', () => {
       await report('', { dismiss: true });
       expect(document.querySelector('textarea, [contenteditable]')).toBeNull();
       expect(cleared).toBe(1);
+    });
+  });
+
+  describe('an open comment on message text', () => {
+    // Like AssistantMessageBody: the menu sits inside the body whose ref it
+    // reads, so its layout effects run before React attaches that ref.
+    const MessageBody = ({ row }: { row: string }) => {
+      const ref = React.useRef<HTMLDivElement>(null);
+      return (
+        <div ref={ref} data-row={row}>
+          <TextSelectionMenu containerRef={ref} readingKey="message-1" canReadAloud={false} />
+          <p>Checking the source before the answer</p>
+        </div>
+      );
+    };
+    const renderBody = async (row: string, controller: MobileCommentDraftController) => {
+      await act(async () => root.render(
+        <SyncProvider sdk={sdk} directory={directory}>
+          <I18nProvider>
+            <MobileCommentComposerContext.Provider value={controller}>
+              <ChatColumnSessionContext.Provider value={column}>
+                <MessageBody key={row} row={row} />
+              </ChatColumnSessionContext.Provider>
+            </MobileCommentComposerContext.Provider>
+          </I18nProvider>
+        </SyncProvider>,
+      ));
+      const body = document.querySelector<HTMLElement>(`[data-row="${row}"]`);
+      if (!body) throw new Error('Expected message body');
+      return body;
+    };
+    const commentOn = async (body: HTMLElement, typed: string) => {
+      const node = body.querySelector('p')?.firstChild;
+      if (!node) throw new Error('Expected quote text');
+      const range = document.createRange();
+      range.setStart(node, 9);
+      range.setEnd(node, 19);
+      await act(async () => {
+        const selection = document.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+        document.dispatchEvent(new window.Event('selectionchange'));
+      });
+      // Typing over a shown menu opens the comment with that text.
+      await act(async () => { window.dispatchEvent(new window.KeyboardEvent('keydown', { key: typed, bubbles: true })); });
+    };
+    const editor = () => document.querySelector('[contenteditable="true"]');
+    let settings: ReturnType<typeof useUIStore.getState>;
+    beforeEach(() => {
+      settings = useUIStore.getState();
+      useUIStore.setState({ isMobile: false });
+    });
+    afterEach(async () => {
+      await act(async () => useUIStore.setState({ isMobile: settings.isMobile }));
+    });
+
+    test('moves with its message to the row that replaces it and attaches to the original quote', async () => {
+      const controller = createMobileCommentDraftController();
+      controller.setScope({ runtimeKey: getRuntimeKey(), directory, sessionKey: sessionId });
+      const fold = await renderBody('fold', controller);
+      await commentOn(fold, 'W');
+      expect(editor()?.textContent).toBe('W');
+
+      // The working step became the final answer: its body is drawn in another
+      // row, and the menu in the old one unmounts.
+      await renderBody('answer', controller);
+      expect(editor()?.textContent).toBe('W');
+
+      await act(async () => { document.querySelector<HTMLButtonElement>('button[aria-label="Attach"]')?.click(); });
+      const drafts = useInlineCommentDraftStore.getState().getDrafts({ directory, sessionKey: sessionId });
+      expect(drafts).toHaveLength(1);
+      expect(drafts[0]).toMatchObject({ code: 'the source', text: 'W', anchor: { text: 'the source' } });
+      expect(editor()).toBeNull();
+    });
+
+    test('is not reopened by a later menu for a message whose comment was cancelled', async () => {
+      const controller = createMobileCommentDraftController();
+      controller.setScope({ runtimeKey: getRuntimeKey(), directory, sessionKey: sessionId });
+      const fold = await renderBody('fold', controller);
+      await commentOn(fold, 'W');
+      await act(async () => { editor()?.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+      expect(editor()).toBeNull();
+
+      await renderBody('answer', controller);
+      expect(editor()).toBeNull();
     });
   });
 

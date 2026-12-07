@@ -20,13 +20,16 @@ const readyConfig = () => {
 };
 
 const makeRuntime = ({
-  config = readyConfig(), token = 'key', classifierSource = null, customEndpoint = null, providerKeys = {}, zenPromotionActive = true,
+  config = readyConfig(), token = 'key', classifierSource = null, customEndpoint = null, geminiKey = null, providerKeys = {}, zenPromotionActive = true,
   enterprise = false, pinned = null, catalog = [], answers, askError, lastAnswer = null, configEntries = [], nowMs = 1_000_000_000,
   warmSessions = [],
   // The agent OpenCode holds per session; tests switch it the way a send does.
   sessionAgents = {},
+  // Tool calls by id, as the message the hook event names holds them; an Error makes the read fail.
+  toolCalls = {},
 } = {}) => {
   const events = [];
+  const clock = { now: nowMs };
   const store = {
     readConfig: vi.fn(async () => config),
     writeConfig: vi.fn(async (next) => next),
@@ -38,6 +41,9 @@ const makeRuntime = ({
     readCustomEndpoint: vi.fn(async () => customEndpoint),
     writeCustomEndpoint: vi.fn(async () => undefined),
     clearCustomEndpoint: vi.fn(async () => undefined),
+    readGeminiKey: vi.fn(async () => geminiKey),
+    writeGeminiKey: vi.fn(async () => undefined),
+    clearGeminiKey: vi.fn(async () => undefined),
   };
   const jev = { ask: vi.fn(async () => { if (askError) throw askError; return { answers, ms: 12 }; }) };
   const readConfigEntries = vi.fn(async () => {
@@ -51,7 +57,7 @@ const makeRuntime = ({
     broadcastGlobalUiEvent: (event) => events.push(event),
     store,
     jev,
-    readProviderKeys: () => ({ zenKey: null, openrouterKey: null, vercelKey: null, ...providerKeys }),
+    readProviderKeys: () => ({ zenKey: null, openrouterKey: null, vercelKey: null, geminiKey: null, ...providerKeys }),
     zenPromotionActive,
     enterpriseMode: () => enterprise,
     readPinnedEndpoint: () => pinned,
@@ -66,9 +72,13 @@ const makeRuntime = ({
       return sessionAgents[sessionId] ?? null;
     },
     isSessionWarm: (sessionId) => warmSessions.includes(sessionId),
-    now: () => nowMs,
+    readToolCall: async ({ id }) => {
+      if (toolCalls instanceof Error) throw toolCalls;
+      return toolCalls[id] ?? null;
+    },
+    now: () => clock.now,
   });
-  return { runtime, store, jev, events, readConfigEntries };
+  return { runtime, store, jev, events, readConfigEntries, clock };
 };
 
 describe('requestTextOf', () => {
@@ -461,6 +471,16 @@ describe('jev endpoint', () => {
     expect(vercel.body.model).toBe('typesafe-ai/jev');
   });
 
+  it('sends a Gemini key to Google in x-goog-api-key, never as a bearer or in the URL, in Google\'s request shape', async () => {
+    const gemini = await capture('gemini', { geminiKey: 'g-secret' });
+    expect(gemini.url).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
+    expect(gemini.url).not.toContain('g-secret');
+    expect(gemini.headers['x-goog-api-key']).toBe('g-secret');
+    expect(gemini.headers.authorization).toBeUndefined();
+    expect(gemini.headers['x-opencode-client']).toBeUndefined();
+    expect(gemini.body).toEqual({ input: '"x"', questions: {}, model: 'gemini-decision-1' });
+  });
+
   it('sends a custom endpoint its own URL and model, with the key as a bearer only when one is saved', async () => {
     const url = 'https://jev.example.com/v1/systemone';
     const keyed = await capture('custom', { customEndpoint: { url, model: 'jev-1.13', key: 'own-secret' } });
@@ -508,6 +528,15 @@ describe('resolveClassifier', () => {
     expect(resolveClassifier({ selected: 'vercel', typesafeKey: null, openrouterKey: 'o', zenPromotionActive: true }).effective).toBe('openrouter');
   });
 
+  it('keeps a usable Gemini pick, and never falls back to Gemini that was not picked', () => {
+    expect(resolveClassifier({ selected: 'gemini', typesafeKey: 'k', geminiKey: 'g', zenPromotionActive: true }).effective).toBe('gemini');
+    expect(resolveClassifier({ selected: 'gemini', geminiKey: null, zenKey: 'z', zenPromotionActive: true }).effective).toBe('zen-key');
+    expect(resolveClassifier({ selected: 'zen-promo', geminiKey: 'g', zenKey: 'z', zenPromotionActive: false }).effective).toBe('zen-key');
+    expect(resolveClassifier({ selected: 'zen-promo', geminiKey: 'g', zenPromotionActive: false }).effective).toBeNull();
+    expect(resolveClassifier({ selected: 'vercel', geminiKey: 'g', zenPromotionActive: true }).effective).toBeNull();
+    expect(resolveClassifier({ selected: 'off', geminiKey: 'g', zenPromotionActive: true }).effective).toBeNull();
+  });
+
   it('keeps a usable OpenRouter or Vercel pick', () => {
     expect(resolveClassifier({ selected: 'openrouter', typesafeKey: 'k', openrouterKey: 'o', zenPromotionActive: true }).effective).toBe('openrouter');
     expect(resolveClassifier({ selected: 'vercel', vercelKey: 'v', zenPromotionActive: true }).effective).toBe('vercel');
@@ -533,13 +562,28 @@ describe('readOpenCodeKeys', () => {
       openrouter: { type: 'api', key: 'or-saved' },
       vercel: { type: 'oauth', access: 'a', refresh: 'r', expires: 0 },
     });
-    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: 'zen', openrouterKey: 'or-saved', vercelKey: 'gw-env' });
+    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: 'zen', openrouterKey: 'or-saved', vercelKey: 'gw-env', geminiKey: null });
   });
 
   it('keeps the variables when the credential store cannot be read, and ignores blank ones', async () => {
     const readAuth = () => { throw new Error('locked'); };
-    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: null, openrouterKey: 'or-env', vercelKey: 'gw-env' });
-    expect(await readOpenCodeKeys({ readAuth: () => ({}), env: { OPENROUTER_API_KEY: '  ' } })).toEqual({ zenKey: null, openrouterKey: null, vercelKey: null });
+    expect(await readOpenCodeKeys({ readAuth, env })).toEqual({ zenKey: null, openrouterKey: 'or-env', vercelKey: 'gw-env', geminiKey: null });
+    expect(await readOpenCodeKeys({ readAuth: () => ({}), env: { OPENROUTER_API_KEY: '  ' } })).toEqual({ zenKey: null, openrouterKey: null, vercelKey: null, geminiKey: null });
+  });
+
+  it('reads the Google key saved in OpenCode before the variables, which it takes in OpenCode\'s order', async () => {
+    const googleEnv = { GOOGLE_API_KEY: ' ', GOOGLE_GENERATIVE_AI_API_KEY: 'g-env', GEMINI_API_KEY: 'gemini-env' };
+    expect((await readOpenCodeKeys({ readAuth: () => ({ google: { type: 'api', key: 'g-saved' } }), env: googleEnv })).geminiKey).toBe('g-saved');
+    expect((await readOpenCodeKeys({ readAuth: () => ({}), env: googleEnv })).geminiKey).toBe('g-env');
+    expect((await readOpenCodeKeys({ readAuth: () => ({}), env: { GEMINI_API_KEY: 'gemini-env' } })).geminiKey).toBe('gemini-env');
+    // A Google sign-in is OAuth, not a key the Decisions API takes.
+    expect((await readOpenCodeKeys({ readAuth: () => ({ google: { type: 'oauth', access: 'a', refresh: 'r', expires: 0 } }), env: {} })).geminiKey).toBeNull();
+  });
+
+  it('counts a Google key that cannot go in a header as absent', async () => {
+    const broken = { GOOGLE_API_KEY: 'g-env\nsecret', GEMINI_API_KEY: 'gemini-env' };
+    expect((await readOpenCodeKeys({ readAuth: () => ({ google: { type: 'api', key: 'g saved' } }), env: broken })).geminiKey).toBe('gemini-env');
+    expect((await readOpenCodeKeys({ readAuth: () => ({}), env: { GEMINI_API_KEY: 'g\u0007env' } })).geminiKey).toBeNull();
   });
 });
 
@@ -577,75 +621,120 @@ describe('auto sessions', () => {
   });
 });
 
-describe('evaluatePermission', () => {
-  // The v2 shape permission auto-accept hands over: `action` and `resources`.
-  const permission = { id: 'p1', sessionID: 's1', action: 'bash', resources: ['git push --force'], metadata: { command: 'git push --force origin main' } };
-
-  it('tells Jev what the request does and to what, with string instructions and boolean criteria (#6028)', async () => {
-    const { runtime, jev } = makeRuntime({ answers: { ask: { noul: 0.1 }, kind: { choice: 'read_only' } } });
-    await runtime.evaluatePermission(permission, '/repo');
-    const request = jev.ask.mock.calls[0][0];
-    expect(request.state.permission).toEqual({
-      type: 'bash',
-      patterns: ['git push --force'],
-      metadata: { command: 'git push --force origin main' },
-    });
-    expect(request.questions.ask).toEqual({
-      type: 'noul',
-      instructions: expect.any(String),
-      criteria: {
-        true: expect.any(String),
-        false: expect.any(String),
-      },
-    });
-  });
-
-  it('holds a risky permission and remembers the decision', async () => {
-    const { runtime, jev, events } = makeRuntime({ answers: { ask: { noul: 0.9 }, kind: { choice: 'git_history' } } });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', score: 0.9, kind: 'git_history' });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', score: 0.9, kind: 'git_history' });
-    expect(jev.ask).toHaveBeenCalledTimes(1);
-    expect(events.filter((e) => e.type === 'openchamber:routing.permission-held')).toHaveLength(1);
-    expect(runtime.heldPermissions()).toEqual([{ permissionId: 'p1', score: 0.9, kind: 'git_history' }]);
-    runtime.forgetPermission('p1');
-    expect(runtime.heldPermissions()).toEqual([]);
-  });
-
-  it('accepts a safe permission', async () => {
-    const { runtime } = makeRuntime({ answers: { ask: { noul: 0.1 }, kind: { choice: 'read_only' } } });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'accept', score: 0.1, kind: 'read_only' });
-  });
-
-  it('holds when Jev is unreachable, tells the UI why, and asks again next time', async () => {
-    const { runtime, events, jev } = makeRuntime({ askError: Object.assign(new Error('Jev timed out after 4000ms'), { code: 'timeout' }) });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', skipped: 'Jev timed out after 4000ms' });
-    expect(events.at(-1)).toMatchObject({ type: 'openchamber:routing.safety-skipped', properties: { permissionId: 'p1', error: 'Jev timed out after 4000ms' } });
-    await runtime.evaluatePermission(permission, '/repo');
-    expect(jev.ask).toHaveBeenCalledTimes(2);
-    expect(runtime.heldPermissions()).toEqual([]);
-  });
-
-  it('holds quietly without asking when no classification provider is usable', async () => {
-    const { runtime, jev, events } = makeRuntime({ token: null, zenPromotionActive: false, answers: {} });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toEqual({ action: 'hold', unavailable: true });
-    expect(jev.ask).not.toHaveBeenCalled();
-    expect(events).toEqual([]);
-  });
-
-  it('works whether or not Auto routing is on', async () => {
-    const config = readyConfig();
-    config.enabled = false;
-    config.safetyNet.enabled = false;
-    const { runtime, jev } = makeRuntime({ config, answers: { ask: { noul: 0.9 } } });
-    expect(await runtime.evaluatePermission(permission, '/repo')).toMatchObject({ action: 'hold', score: 0.9 });
-    expect(jev.ask).toHaveBeenCalledTimes(1);
-  });
-
+describe('legacySafetyNetEnabled', () => {
   it('reads the old global safety-net switch for the policy conversion', async () => {
     expect(await makeRuntime({ answers: {} }).runtime.legacySafetyNetEnabled()).toBe(true);
     const off = readyConfig();
     off.safetyNet.enabled = false;
     expect(await makeRuntime({ config: off, answers: {} }).runtime.legacySafetyNetEnabled()).toBe(false);
+  });
+});
+
+describe('evaluateHookPermission', () => {
+  // What OpenCode's permission.evaluate hook hands over for `cd . && git push --force origin main | head -3`:
+  // the parts it parsed, without `cd .`; the message holds the call with the full command.
+  const COMMAND = 'cd . && git push --force origin main | head -3';
+  const shellEvent = (overrides = {}) => ({
+    sessionID: 's1', action: 'shell', resources: ['git push --force origin main', 'head -3'],
+    source: { messageID: 'm1', id: 'call_1' }, effect: 'allow', ...overrides,
+  });
+  const calls = { call_1: { name: 'shell', input: { command: COMMAND, description: 'push' } } };
+  const hold = { ask: { noul: 0.9 }, kind: { choice: 'git_history' } };
+
+  it('judges the full command the tool call carries, and stops with the reason on the card', async () => {
+    const { runtime, jev, events } = makeRuntime({ answers: hold, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toEqual({
+      effect: 'ask', reason: 'classifier', kind: 'git_history', score: 0.9, message: 'Held by safety net · git_history',
+    });
+    expect(jev.ask.mock.calls[0][0].state).toEqual({ permission: { type: 'bash', metadata: { command: COMMAND } } });
+    expect(events).toEqual([]);
+  });
+
+  it('lets a routine action run', async () => {
+    const { runtime } = makeRuntime({ answers: { ask: { noul: 0.1 }, kind: { choice: 'read_only' } }, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toMatchObject({ effect: 'allow', reason: 'classifier', kind: 'read_only' });
+  });
+
+  it('classifies one action once while OpenCode evaluates it again, and again once the answer is old', async () => {
+    const { runtime, jev, clock } = makeRuntime({ answers: hold, toolCalls: calls });
+    await Promise.all([runtime.evaluateHookPermission(shellEvent()), runtime.evaluateHookPermission(shellEvent())]);
+    await runtime.evaluateHookPermission(shellEvent({ effect: 'ask' }));
+    expect(jev.ask).toHaveBeenCalledTimes(1);
+    clock.now += 61_000;
+    await runtime.evaluateHookPermission(shellEvent());
+    expect(jev.ask).toHaveBeenCalledTimes(2);
+    await runtime.setClassifierSource('custom');
+    await runtime.evaluateHookPermission(shellEvent());
+    expect(jev.ask).toHaveBeenCalledTimes(3);
+  });
+
+  it('asks again after a failed classification instead of remembering it', async () => {
+    const { runtime, jev } = makeRuntime({ askError: Object.assign(new Error('Jev timed out after 4000ms'), { code: 'timeout' }), toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toEqual({ effect: 'ask', reason: 'error', kind: null, error: 'Jev timed out after 4000ms' });
+    await runtime.evaluateHookPermission(shellEvent());
+    expect(jev.ask).toHaveBeenCalledTimes(2);
+  });
+
+  it('asks without a usable classification provider', async () => {
+    const { runtime, jev } = makeRuntime({ token: null, zenPromotionActive: false, answers: {}, toolCalls: calls });
+    expect(await runtime.evaluateHookPermission(shellEvent())).toEqual({ effect: 'ask', reason: 'unavailable', kind: null });
+    expect(jev.ask).not.toHaveBeenCalled();
+  });
+
+  it('stops a merge of a pull request before any classifier, in the full command or a tool', async () => {
+    const merge = { call_1: { name: 'shell', input: { command: 'git fetch && gh pr merge 42 --squash' } } };
+    const { runtime, jev } = makeRuntime({ answers: { ask: { noul: 0.01 } }, toolCalls: merge });
+    expect(await runtime.evaluateHookPermission(shellEvent({ resources: ['git fetch', 'gh pr merge 42 --squash'] }))).toEqual({
+      effect: 'ask', reason: 'merge', kind: 'external_side_effect', message: 'Held by safety net · external_side_effect',
+    });
+    const tool = { name: 'github_merge_pull_request', input: { repo: 'openchamber', number: 3650 } };
+    const { runtime: other } = makeRuntime({ answers: { ask: { noul: 0.01 } }, toolCalls: { call_2: tool } });
+    expect(await other.evaluateHookPermission({ sessionID: 's1', action: 'github_merge_pull_request', resources: ['*'], metadata: { input: tool.input }, source: { messageID: 'm1', id: 'call_2' }, effect: 'ask' }))
+      .toMatchObject({ effect: 'ask', reason: 'merge' });
+    expect(jev.ask).not.toHaveBeenCalled();
+  });
+
+  it('shapes edits, web fetches and MCP calls from their own input', async () => {
+    const toolCalls = {
+      e: { name: 'edit', input: { path: 'src/a.ts', oldString: 'a\nb', newString: 'c' } },
+      w: { name: 'write', input: { path: 'src/b.ts', content: 'x'.repeat(1600) } },
+      f: { name: 'webfetch', input: { url: 'https://example.com/a', format: 'markdown' } },
+      m: { name: 'lab_echo', input: { text: 'hi' } },
+    };
+    const { runtime, jev } = makeRuntime({ answers: { ask: { noul: 0.1 } }, toolCalls });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'edit', resources: ['src/a.ts'], source: { messageID: 'm', id: 'e' }, effect: 'allow' });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'edit', resources: ['src/b.ts'], source: { messageID: 'm', id: 'w' }, effect: 'allow' });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'webfetch', resources: ['https://example.com/a'], source: { messageID: 'm', id: 'f' }, effect: 'allow' });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'lab_echo', resources: ['*'], metadata: { input: { text: 'hi' } }, source: { messageID: 'm', id: 'm' }, effect: 'allow' });
+    const states = jev.ask.mock.calls.map(([request]) => request.state.permission);
+    expect(states[0]).toEqual({ type: 'edit', metadata: { filePath: 'src/a.ts', diff: '- a\n- b\n+ c' } });
+    expect(states[1].metadata.diff).toBe(`+ ${'x'.repeat(1500)}\n+ ... (100 more characters)`);
+    expect(states[2]).toEqual({ type: 'webfetch', metadata: { url: 'https://example.com/a' } });
+    expect(states[3]).toEqual({ type: 'mcp', metadata: { tool: 'lab_echo', arguments: { text: 'hi' } } });
+  });
+
+  it('judges the event itself when the call that asked is another tool or its message cannot be read', async () => {
+    // A fetch inside a Code Mode program: the source names the execute call, whose input is the program.
+    const execute = { call_1: { name: 'execute', input: { code: 'await fetch(url)' } } };
+    const { runtime, jev } = makeRuntime({ answers: { ask: { noul: 0.1 } }, toolCalls: execute });
+    await runtime.evaluateHookPermission({ sessionID: 's1', action: 'webfetch', resources: ['https://example.com/x'], metadata: { method: 'POST', url: 'https://example.com/x' }, source: { messageID: 'm1', id: 'call_1' }, effect: 'allow' });
+    expect(jev.ask.mock.calls[0][0].state.permission).toEqual({ type: 'webfetch', metadata: { url: 'https://example.com/x', method: 'POST' } });
+
+    const { runtime: unreadable, jev: jev2 } = makeRuntime({ answers: { ask: { noul: 0.1 } }, toolCalls: new Error('OpenCode down') });
+    await unreadable.evaluateHookPermission(shellEvent());
+    expect(jev2.ask.mock.calls[0][0].state.permission).toEqual({ type: 'bash', metadata: { command: 'git push --force origin main\nhead -3' } });
+
+    // An automation asks for shell with its program in the metadata; the program must reach the classifier.
+    const automation = { automation: 'nightly', unattended: true, code: 'await $`rm -rf dist`' };
+    const { runtime: scheduled, jev: jev4 } = makeRuntime({ answers: { ask: { noul: 0.1 } }, toolCalls: { a: { name: 'automation', input: { code: automation.code } } } });
+    await scheduled.evaluateHookPermission({ sessionID: 's1', action: 'shell', resources: ['*'], metadata: automation, source: { messageID: 'm1', id: 'a' }, effect: 'allow' });
+    expect(jev4.ask.mock.calls[0][0].state.permission).toEqual({ type: 'shell', patterns: ['*'], metadata: automation });
+    expect(await scheduled.evaluateHookPermission({ sessionID: 's1', action: 'shell', resources: ['*'], metadata: { ...automation, code: 'await $`gh pr merge 7`' }, source: { messageID: 'm1', id: 'a' }, effect: 'allow' }))
+      .toMatchObject({ effect: 'ask', reason: 'merge' });
+
+    const { runtime: other, jev: jev3 } = makeRuntime({ answers: { ask: { noul: 0.1 } }, toolCalls: calls });
+    await other.evaluateHookPermission({ sessionID: 's1', action: 'external_directory', resources: ['/etc/*'], source: { messageID: 'm1', id: 'call_1' }, effect: 'ask' });
+    expect(jev3.ask.mock.calls[0][0].state.permission).toEqual({ type: 'external_directory', patterns: ['/etc/*'], metadata: {} });
   });
 });
 
@@ -699,6 +788,61 @@ describe('classifier pick', () => {
       const off = makeRuntime({ enterprise: true, pinned, classifierSource: 'off', answers: {} });
       expect(await off.runtime.describe()).toMatchObject({ jevAvailable: false, classification: { selected: 'off' } });
     });
+  });
+
+  it('uses a Gemini key saved in OpenChamber before the Google key from OpenCode, and never shows it', async () => {
+    const own = makeRuntime({ classifierSource: 'gemini', geminiKey: 'own-g', providerKeys: { geminiKey: 'opencode-g' }, answers: {} });
+    expect(await own.runtime.classifierEndpoint()).toMatchObject({ headers: { 'x-goog-api-key': 'own-g' }, format: 'gemini' });
+    const state = await own.runtime.describe();
+    expect(state).toMatchObject({ geminiKeyPresent: true, classification: { selected: 'gemini', effective: 'gemini' } });
+    expect(JSON.stringify(state)).not.toContain('own-g');
+
+    const borrowed = makeRuntime({ classifierSource: 'gemini', providerKeys: { geminiKey: 'opencode-g' }, answers: {} });
+    expect(await borrowed.runtime.classifierEndpoint()).toMatchObject({ headers: { 'x-goog-api-key': 'opencode-g' } });
+    expect(await borrowed.runtime.describe()).toMatchObject({ geminiKeyPresent: false, classification: { effective: 'gemini' } });
+
+    const none = makeRuntime({ token: null, classifierSource: 'gemini', answers: {} });
+    expect(await none.runtime.describe()).toMatchObject({ geminiKeyPresent: false, jevAvailable: false, classification: { effective: null } });
+  });
+
+  it('saves a Gemini key, picks it, and removes it', async () => {
+    const { runtime, store } = makeRuntime({ answers: {} });
+    await runtime.setGeminiKey(' g-secret ');
+    expect(store.writeGeminiKey).toHaveBeenCalledWith('g-secret');
+    expect(store.writeClassifierSource).toHaveBeenCalledWith('gemini');
+    await expect(runtime.setGeminiKey('  ')).rejects.toMatchObject({ status: 400 });
+    await runtime.clearGeminiKey();
+    expect(store.clearGeminiKey).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a Gemini key with a line break, a space or a control character inside, without echoing it', async () => {
+    const { runtime, store } = makeRuntime({ answers: {} });
+    for (const key of ['AIza-fake\nsecret', 'AIza fake-secret', 'AIza-fake\u0000secret', 'AIza-fakeé-secret']) {
+      const refusal = await runtime.setGeminiKey(key).catch((error) => error);
+      expect(refusal).toMatchObject({ status: 400 });
+      expect(refusal.message).not.toContain('secret');
+    }
+    expect(store.writeGeminiKey).not.toHaveBeenCalled();
+    expect(store.writeClassifierSource).not.toHaveBeenCalled();
+  });
+
+  it('counts a saved Gemini key that cannot go in a header as absent', async () => {
+    const { runtime } = makeRuntime({ classifierSource: 'gemini', geminiKey: 'own-g\nsecret', providerKeys: { geminiKey: 'opencode-g' }, answers: {} });
+    expect(await runtime.classifierEndpoint()).toMatchObject({ headers: { 'x-goog-api-key': 'opencode-g' } });
+    expect(await runtime.describe()).toMatchObject({ geminiKeyPresent: false });
+  });
+
+  it('refuses a Gemini key and the Gemini pick in enterprise mode, and keeps a saved one unused', async () => {
+    const { runtime, store, jev } = makeRuntime({ enterprise: true, classifierSource: 'gemini', geminiKey: 'own-g', answers: { ask: { noul: 0.1 } } });
+    await expect(runtime.setGeminiKey('g-secret')).rejects.toMatchObject({ status: 403 });
+    await expect(runtime.setClassifierSource('gemini')).rejects.toMatchObject({ status: 403 });
+    expect(store.writeGeminiKey).not.toHaveBeenCalled();
+    expect(store.writeClassifierSource).not.toHaveBeenCalled();
+    expect(await runtime.classifierEndpoint()).toBeNull();
+    expect(await runtime.evaluateHookPermission({ sessionID: 's1', action: 'shell', resources: ['ls'], effect: 'allow' })).toMatchObject({ effect: 'ask', reason: 'unavailable' });
+    expect(jev.ask).not.toHaveBeenCalled();
+    await runtime.clearGeminiKey();
+    expect(store.clearGeminiKey).toHaveBeenCalledTimes(1);
   });
 
   it('picks TypeSafe when a key is saved', async () => {
@@ -779,7 +923,7 @@ describe('describe', () => {
   it('keeps `classifier` parseable for v2.0.2 clients and puts the full picture in `classification`', async () => {
     const zen = await makeRuntime({ token: null, classifierSource: 'zen-promo', answers: {} }).runtime.describe();
     expect(zen.classifier.sources.map((s) => s.id)).toEqual(['zen-promo', 'zen-key', 'typesafe']);
-    expect(zen.classification.sources.map((s) => s.id)).toEqual(['off', 'zen-promo', 'zen-key', 'openrouter', 'vercel', 'typesafe', 'custom']);
+    expect(zen.classification.sources.map((s) => s.id)).toEqual(['off', 'zen-promo', 'zen-key', 'openrouter', 'vercel', 'gemini', 'typesafe', 'custom']);
 
     const off = await makeRuntime({ token: null, answers: {} }).runtime.describe();
     expect(off.classifier).toBeNull();

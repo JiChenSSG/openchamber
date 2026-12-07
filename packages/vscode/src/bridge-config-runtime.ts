@@ -32,10 +32,6 @@ import {
   updateSkill,
   deleteSkill,
   renameSkill,
-  isManagedSkillPath,
-  readSkillSupportingFile,
-  writeSkillSupportingFile,
-  deleteSkillSupportingFile,
   type SkillScope,
   type DiscoveredSkill,
   SKILL_SCOPE,
@@ -66,6 +62,7 @@ import {
   getWebSearchSource,
   type SnippetScope,
 } from './opencodeConfig';
+import { deleteSkillSupportingFile, readSkillSupportingFile, writeSkillSupportingFile } from './skill-supporting-files';
 import { compactionUpdateSchema, parseWebSearchSelection, skillSwitchRequestSchema } from './opencode-config-v2';
 import {
   getSkillsCatalogSourceItems,
@@ -77,8 +74,10 @@ import {
 import { buildAppliedResponse } from './config-mutation-response';
 import { magicPromptRequestSchema, type MagicPromptHttpResponse, type MagicPromptRequest } from './magic-prompts';
 import type { BridgeContext, BridgeResponse } from './bridge';
+import type { readSettingsForBridge } from './bridge-settings-runtime';
 import { normalizeWindowsDriveLetter } from './pathUtils';
 import { appendInstalledSources, removeInstalledSources } from '../../web/server/lib/skills-catalog/installed-sources.js';
+import { buildSkillsListResponse } from './skills-list-response';
 
 type BridgeMessageInput = {
   id: string;
@@ -87,11 +86,11 @@ type BridgeMessageInput = {
 };
 
 type ConfigRuntimeDeps = {
-  readSettings: (ctx?: BridgeContext) => Record<string, unknown>;
+  readSettings: typeof readSettingsForBridge;
   persistSettings: (changes: Record<string, unknown>, ctx?: BridgeContext) => Promise<Record<string, unknown>>;
-  /** One `/api/magic-prompts` request; the webview answers with the returned status and body. */
   handleMagicPromptRequest: (request: MagicPromptRequest) => Promise<MagicPromptHttpResponse>;
   fetchOpenCodeSkillsFromApi: (ctx: BridgeContext | undefined, workingDirectory?: string) => Promise<DiscoveredSkill[] | null>;
+  loadSkillBody: (ctx: BridgeContext | undefined, skill: DiscoveredSkill, workingDirectory?: string) => Promise<DiscoveredSkill>;
   clientReloadDelayMs: number;
 };
 
@@ -190,10 +189,8 @@ export async function handleConfigBridgeMessage(
       };
     }
 
-    case 'api:config/settings:get': {
-      const settings = deps.readSettings(ctx);
-      return { id, type, success: true, data: settings };
-    }
+    case 'api:config/settings:get':
+      return { id, type, success: true, data: await deps.readSettings(ctx) };
 
     case 'api:config/settings:save': {
       const changes = (payload as Record<string, unknown>) || {};
@@ -238,8 +235,8 @@ export async function handleConfigBridgeMessage(
     }
 
     case 'api:config/reload': {
-      await ctx?.manager?.restart();
-      return { id, type, success: true, data: { restarted: true } };
+      const restarted = await ctx?.manager?.restart() ?? false;
+      return { id, type, success: true, data: { restarted } };
     }
 
     case 'api:config/disabled-agents': {
@@ -253,7 +250,6 @@ export async function handleConfigBridgeMessage(
         name?: string;
         body?: Record<string, unknown>;
         directory?: string;
-        /** `config` or `permissions`, mirroring the web sub-routes. */
         resource?: string;
       };
       const agentName = typeof name === 'string' ? name.trim() : '';
@@ -265,8 +261,6 @@ export async function handleConfigBridgeMessage(
       const normalizedMethod = typeof method === 'string' && method.trim() ? method.trim().toUpperCase() : 'GET';
 
       if (normalizedMethod === 'GET') {
-        // Mirrors the web routes: `/config` answers the canonical v2 entity and
-        // `/permissions` the effective rule list.
         if (resource === 'config') {
           return { id, type, success: true, data: getAgentConfig(agentName, workingDirectory) };
         }
@@ -328,7 +322,6 @@ export async function handleConfigBridgeMessage(
         name?: string;
         body?: Record<string, unknown>;
         directory?: string;
-        /** `config`, mirroring the web sub-route. */
         resource?: string;
       };
       const commandName = typeof name === 'string' ? name.trim() : '';
@@ -390,8 +383,6 @@ export async function handleConfigBridgeMessage(
       return { id, type, success: false, error: `Unsupported method: ${normalizedMethod}` };
     }
 
-    // GET/PUT /api/config/websearch — see the web routes in
-    // packages/web/server/lib/opencode/routes.js.
     case 'api:config/websearch': {
       // SAFETY: every field is checked before use: `method` against a literal,
       // `directory` by resolveWorkingDirectory, `selection` by parseWebSearchSelection.
@@ -407,8 +398,6 @@ export async function handleConfigBridgeMessage(
       return { id, type, success: true, data: { success: true, changed: result.changed } };
     }
 
-    // PUT /api/config/warming — see the web route in
-    // packages/web/server/lib/opencode/routes.js.
     case 'api:config/warming': {
       const enabled = (payload as { enabled?: unknown } | undefined)?.enabled;
       if (typeof enabled !== 'boolean') {
@@ -418,8 +407,6 @@ export async function handleConfigBridgeMessage(
       return { id, type, success: true, data: { success: true, changed: result.changed } };
     }
 
-    // PUT /api/config/compaction — see the web route in
-    // packages/web/server/lib/opencode/routes.js.
     case 'api:config/compaction': {
       const parsed = compactionUpdateSchema.safeParse(payload ?? {});
       if (!parsed.success) {
@@ -429,8 +416,6 @@ export async function handleConfigBridgeMessage(
       return { id, type, success: true, data: { success: true, changed: result.changed } };
     }
 
-    // PUT /api/config/skill-switch — see the web route in
-    // packages/web/server/lib/opencode/skill-routes.js.
     case 'api:config/skill-switch': {
       const parsed = skillSwitchRequestSchema.extend({ directory: z.string().optional() }).safeParse(payload);
       if (!parsed.success) {
@@ -556,9 +541,6 @@ export async function handleConfigBridgeMessage(
         const result = target === 'entry'
           ? setPluginEntryEnabled(pluginId, enabled, workingDirectory, switchDirectory)
           : setPluginFileEnabled(pluginId, enabled, workingDirectory, switchDirectory);
-        // The store is the durable state and is already written. When the
-        // managed layer cannot follow, the child applies the switch at its next
-        // launch, so this answers saved with a restart, like the web route.
         let requiresManualRestart = true;
         try {
           ({ requiresManualRestart } = await manager.refreshPluginSwitches());
@@ -658,7 +640,6 @@ export async function handleConfigBridgeMessage(
       }
 
       if (normalizedMethod === 'POST' && !snippetName) {
-        // `content` asks for a snippet body's preview, `text` for a prompt's expansion.
         const text = body?.content !== undefined
           ? previewSnippet(String(body.content), workingDirectory)
           : expandSnippets(typeof body?.text === 'string' ? body.text : '', workingDirectory);
@@ -700,26 +681,8 @@ export async function handleConfigBridgeMessage(
       const normalizedMethod = typeof method === 'string' && method.trim() ? method.trim().toUpperCase() : 'GET';
 
       if (!name && normalizedMethod === 'GET') {
-        // A failed OpenCode list is flagged so the store treats the disk scan as
-        // partial instead of caching it as the complete list (#3921).
         const openCodeSkills = await deps.fetchOpenCodeSkillsFromApi(ctx, workingDirectory);
-        const skills = mergeDiscoveredSkills(openCodeSkills || [], discoverSkills(workingDirectory));
-        return {
-          id,
-          type,
-          success: true,
-          data: {
-            ...(openCodeSkills === null ? { openCodeSkillsUnavailable: true } : {}),
-            skills: skills.map((skill) => ({
-              ...skill,
-              renamable: Boolean(
-                skill.path
-                && skill.path !== '<built-in>'
-                && isManagedSkillPath(skill.path, workingDirectory)
-              ),
-            })),
-          },
-        };
+        return { id, type, success: true, data: buildSkillsListResponse(openCodeSkills, workingDirectory, ctx?.manager?.getManagedLaunchEnvironment() ?? null) };
       }
 
       const skillName = typeof name === 'string' ? name.trim() : '';
@@ -728,8 +691,9 @@ export async function handleConfigBridgeMessage(
       }
 
       if (normalizedMethod === 'GET') {
-        const discoveredSkill = (await resolveDiscoveredSkills(deps, ctx, workingDirectory))
+        const listedSkill = (await resolveDiscoveredSkills(deps, ctx, workingDirectory))
           .find((skill) => skill.name === skillName);
+        const discoveredSkill = listedSkill && await deps.loadSkillBody(ctx, listedSkill, workingDirectory);
         const sources = getSkillSources(skillName, workingDirectory, discoveredSkill || null);
         return {
           id,
@@ -786,7 +750,6 @@ export async function handleConfigBridgeMessage(
         try {
           removeInstalledSources(skillName);
         } catch (error) {
-          // Provenance only refines the Installed badge; the skill is gone either way.
           console.error('Failed to forget skill install provenance:', error);
         }
         return {
@@ -801,7 +764,7 @@ export async function handleConfigBridgeMessage(
     }
 
     case 'api:config/skills:catalog': {
-      const sources = getSkillsCatalogSources(parseSkillsCatalogSources(deps.readSettings(ctx)));
+      const sources = getSkillsCatalogSources(parseSkillsCatalogSources(await deps.readSettings(ctx)));
       return { id, type, success: true, data: { ok: true, sources, itemsBySource: {} } };
     }
 
@@ -811,7 +774,7 @@ export async function handleConfigBridgeMessage(
       const data = await getSkillsCatalogSourceItems({
         sourceId: String(sourceId || ''),
         refresh: refresh === true,
-        additionalSources: parseSkillsCatalogSources(deps.readSettings(ctx)),
+        additionalSources: parseSkillsCatalogSources(await deps.readSettings(ctx)),
         installedSkills: await resolveDiscoveredSkills(deps, ctx, workingDirectory),
       });
       return { id, type, success: true, data };
@@ -860,7 +823,6 @@ export async function handleConfigBridgeMessage(
           try {
             appendInstalledSources(installed.map((entry) => ({ ...entry, sourceId, sourceRef: String(body.source || '') })));
           } catch (error) {
-            // Provenance only refines the Installed badge; the install already succeeded.
             console.error('Failed to record skill install provenance:', error);
           }
         }

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { FileTextEncoding } from './files-api';
 
 export type FilesystemErrorReason =
   | 'os-permission'
@@ -8,20 +9,27 @@ export type FilesystemErrorReason =
   | 'too-large'
   | 'outside-workspace'
   | 'invalid-response'
+  | 'unencodable'
+  | 'unknown-encoding'
+  | 'encoding-changed'
+  | 'unsupported'
   | 'unknown';
 
 export class FilesystemError extends Error {
   readonly reason: FilesystemErrorReason;
   readonly status?: number;
-  /** The server's size ceiling, set when an upload was rejected for its size. */
   readonly maxBytes?: number;
+  readonly character?: string;
+  readonly encoding?: FileTextEncoding;
 
-  constructor(message: string, options: { reason?: FilesystemErrorReason; status?: number; maxBytes?: number } = {}) {
+  constructor(message: string, options: { reason?: FilesystemErrorReason; status?: number; maxBytes?: number; character?: string; encoding?: FileTextEncoding } = {}) {
     super(message);
     this.name = 'FilesystemError';
     this.reason = options.reason ?? 'unknown';
     this.status = options.status;
     this.maxBytes = options.maxBytes;
+    this.character = options.character;
+    this.encoding = options.encoding;
   }
 }
 
@@ -44,14 +52,15 @@ export const parseFilesystemErrorReason = (value: unknown): FilesystemErrorReaso
     case 'too-large':
     case 'outside-workspace':
     case 'invalid-response':
+    case 'unencodable':
+    case 'unknown-encoding':
+    case 'encoding-changed':
       return value;
     default:
       return 'unknown';
   }
 };
 
-// Web rejects with an Error; the VS Code bridge rejects with a plain object
-// that carries the message.
 const messageCarrierSchema = z.object({ message: z.string() });
 
 export const isFileMissingError = (error: unknown): boolean => {
@@ -66,4 +75,3 @@ export const isFileMissingError = (error: unknown): boolean => {
     || normalized.includes('no such file')
     || normalized.includes('does not exist');
 };
-

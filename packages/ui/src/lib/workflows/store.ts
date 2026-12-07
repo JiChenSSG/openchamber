@@ -7,14 +7,6 @@ import { fetchProjectWorkflowRuns, fetchWorkflowRuns } from './api';
 import type { WorkflowRun } from './model';
 import { isRunInScope, type WorkflowProjectScope } from './project-scope';
 
-/**
- * Workflow runs per session, as the chat card and the work-status panel show
- * them. A session's list is read once from the server; after that the
- * server's `openchamber:workflow-run` events keep each run current.
- *
- * A failed read never blanks runs already held: it leaves them and records the
- * error, so the card of a running workflow does not vanish over a hiccup.
- */
 
 type SessionRuns = {
   status: 'idle' | 'loading' | 'ready' | 'error';
@@ -23,19 +15,18 @@ type SessionRuns = {
 
 interface WorkflowRunsState {
   bySession: Record<string, SessionRuns>;
-  /** Projects whose runs of every session were read, for the panel's project view, by their folders joined. */
   byDirectory: Record<string, SessionRuns['status']>;
   load: (sessionId: string) => Promise<void>;
   loadDirectory: (directories: readonly string[]) => Promise<void>;
   apply: (run: WorkflowRun) => void;
-  /** Drops a run the user deleted. */
   remove: (sessionId: string, runId: string) => void;
-  /** Reads again every session a surface has asked about, after a gap in events. */
   reloadLoaded: () => void;
   reset: () => void;
 }
 
 const EMPTY_RUNS: WorkflowRun[] = [];
+
+export const runGroupOf = (run: Pick<WorkflowRun, 'parentSessionId'>): string => run.parentSessionId ?? '';
 
 const upsert = (runs: WorkflowRun[], run: WorkflowRun): WorkflowRun[] => {
   const index = runs.findIndex((candidate) => candidate.id === run.id);
@@ -45,44 +36,40 @@ const upsert = (runs: WorkflowRun[], run: WorkflowRun): WorkflowRun[] => {
   return next;
 };
 
-/**
- * A store over `fetchRuns`; the app's one reads the OpenChamber server, tests
- * pass their own.
- */
 export const createWorkflowRunsStore = (
   fetchRuns: (sessionId: string) => Promise<WorkflowRun[]>,
   fetchDirectoryRuns: (directories: readonly string[]) => Promise<WorkflowRun[]> = async () => [],
 ) => {
-  // Event order: a run an event touched after a read started is newer than
-  // what that read returns, so the read keeps it.
   let eventSequence = 0;
+  let generation = 0;
+  const directoryRead = new Map<string, number>();
   const touchedAt = new Map<string, number>();
-  // Each session's newest read. The counter never restarts, so a read that
-  // was on its way when the runtime changed can never pass for a newer one.
   let requestSequence = 0;
   const loadSequence = new Map<string, number>();
-  // Run ids never come back, so a deleted one stays out of every later read,
-  // including one that was on its way when it was deleted.
   const removed = new Set<string>();
 
   return create<WorkflowRunsState>((set, get) => ({
     bySession: {},
     byDirectory: {},
 
-    // Merged run by run, like events: a session's own read or an event that
-    // lands meanwhile is not undone, and a deleted run stays out.
     loadDirectory: async (directories) => {
       const key = directories.join('\n');
+      const startedAt = eventSequence;
+      const readGeneration = generation;
+      requestSequence += 1;
+      const request = requestSequence;
+      directoryRead.set(key, request);
       set((state) => ({ byDirectory: { ...state.byDirectory, [key]: 'loading' } }));
       try {
         const fetched = await fetchDirectoryRuns(directories);
+        if (readGeneration !== generation || directoryRead.get(key) !== request) return;
         for (const run of fetched) {
           if (removed.has(run.id)) continue;
-          const held = get().bySession[run.parentSessionId]?.runs.find((candidate) => candidate.id === run.id);
-          if (held && (touchedAt.get(run.id) ?? -1) >= 0) continue;
+          const held = get().bySession[runGroupOf(run)]?.runs.find((candidate) => candidate.id === run.id);
+          if (held && (touchedAt.get(run.id) ?? -1) > startedAt) continue;
           set((state) => {
-            const current = state.bySession[run.parentSessionId];
-            return { bySession: { ...state.bySession, [run.parentSessionId]: { status: current?.status ?? 'idle', runs: upsert(current?.runs ?? EMPTY_RUNS, run) } } };
+            const current = state.bySession[runGroupOf(run)];
+            return { bySession: { ...state.bySession, [runGroupOf(run)]: { status: current?.status ?? 'idle', runs: upsert(current?.runs ?? EMPTY_RUNS, run) } } };
           });
         }
         set((state) => ({ byDirectory: { ...state.byDirectory, [key]: 'ready' } }));
@@ -118,11 +105,11 @@ export const createWorkflowRunsStore = (
       eventSequence += 1;
       touchedAt.set(run.id, eventSequence);
       set((state) => {
-        const current = state.bySession[run.parentSessionId];
+        const current = state.bySession[runGroupOf(run)];
         return {
           bySession: {
             ...state.bySession,
-            [run.parentSessionId]: { status: current?.status ?? 'idle', runs: upsert(current?.runs ?? EMPTY_RUNS, run) },
+            [runGroupOf(run)]: { status: current?.status ?? 'idle', runs: upsert(current?.runs ?? EMPTY_RUNS, run) },
           },
         };
       });
@@ -139,8 +126,6 @@ export const createWorkflowRunsStore = (
     },
 
     reloadLoaded: () => {
-      // Nothing shows them while workflows are off: mark them unread instead,
-      // so the surfaces read them again once workflows are turned on.
       if (!selectWorkflowsShown(useUIStore.getState())) {
         set((state) => ({
           bySession: Object.fromEntries(Object.entries(state.bySession).map(([id, entry]) => [id, { ...entry, status: 'idle' as const }])),
@@ -157,6 +142,8 @@ export const createWorkflowRunsStore = (
     },
 
     reset: () => {
+      generation += 1;
+      directoryRead.clear();
       touchedAt.clear();
       loadSequence.clear();
       removed.clear();
@@ -167,18 +154,11 @@ export const createWorkflowRunsStore = (
 
 export const useWorkflowRunsStore = createWorkflowRunsStore(fetchWorkflowRuns, fetchProjectWorkflowRuns);
 
-/**
- * The workflow runs of a session, read from the server the first time a
- * surface asks. Empty while workflows are not shown (`selectWorkflowsShown`).
- */
 export const useSessionWorkflowRuns = (sessionId: string | null): WorkflowRun[] => {
   const available = useUIStore(selectWorkflowsShown);
   const runs = useWorkflowRunsStore((state) => (sessionId ? state.bySession[sessionId]?.runs : undefined) ?? EMPTY_RUNS);
   const load = useWorkflowRunsStore((state) => state.load);
 
-  // Read when a surface first shows the session, and again on the next mount
-  // after a failed read; while a read runs or after one landed, events and
-  // reconnects keep the list current.
   React.useEffect(() => {
     if (!available || !sessionId) return;
     const current = useWorkflowRunsStore.getState().bySession[sessionId]?.status;
@@ -189,17 +169,11 @@ export const useSessionWorkflowRuns = (sessionId: string | null): WorkflowRun[] 
   return available ? runs : EMPTY_RUNS;
 };
 
-/** One run of a session by id, for the chat card of the call that proposed it. */
 export const useWorkflowRun = (sessionId: string | null, runId: string | null): WorkflowRun | null => {
   const runs = useSessionWorkflowRuns(sessionId);
   return React.useMemo(() => (runId ? runs.find((run) => run.id === runId) ?? null : null), [runId, runs]);
 };
 
-/**
- * The runs of every session in a project (its folder and its worktrees),
- * oldest first, read from the server the first time a surface asks; events
- * keep them current after that. Empty while workflows are not shown (`selectWorkflowsShown`).
- */
 export const useProjectWorkflowRuns = (scope: WorkflowProjectScope | null): WorkflowRun[] => {
   const available = useUIStore(selectWorkflowsShown);
   const bySession = useWorkflowRunsStore((state) => state.bySession);

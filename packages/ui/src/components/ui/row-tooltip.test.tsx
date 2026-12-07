@@ -1,4 +1,5 @@
-import { afterAll, afterEach, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, expect, jest, test } from 'bun:test';
+import { setTimeout as nodeSetTimeout } from 'node:timers';
 import React, { act } from 'react';
 import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
@@ -40,7 +41,18 @@ afterAll(async () => {
 
 const DELAY_MS = 350;
 
-const wait = (ms: number) => act(() => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
+const windowSetTimeout = browser.setTimeout;
+const windowClearTimeout = browser.clearTimeout;
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  browser.setTimeout = nodeSetTimeout;
+  browser.clearTimeout = (id) => clearTimeout(id);
+});
+
+const wait = (ms: number) => act(async () => {
+  jest.advanceTimersByTime(ms);
+});
 
 const pointer = (type: string, init: { pointerType?: string; buttons?: number } = {}) => (
   new window.PointerEvent(type, { bubbles: type !== 'pointerleave', pointerType: init.pointerType ?? 'mouse', buttons: init.buttons ?? 0 })
@@ -59,6 +71,9 @@ afterEach(async () => {
   root = null;
   host = null;
   list = null;
+  browser.setTimeout = windowSetTimeout;
+  browser.clearTimeout = windowClearTimeout;
+  jest.useRealTimers();
 });
 
 const render = async (node: React.ReactNode) => {
@@ -157,4 +172,33 @@ test('hover: adds no DOM around the button, mounts no tooltip at rest, and keeps
 
   await act(async () => { button?.dispatchEvent(pointer('pointerdown')); });
   expect(pressed).toBe(1);
+});
+
+test('delegated: an open tooltip follows its control when the label changes, and closes when it goes', async () => {
+  const { container, over } = await mountDelegated();
+  await over('pin');
+  await wait(DELAY_MS);
+  const pin = container.querySelector('#pin');
+  await act(async () => { pin?.setAttribute('data-row-tooltip', 'Unpin it'); });
+  expect(tooltipText()).toBe('Unpin it');
+  await act(async () => { pin?.removeAttribute('data-row-tooltip'); });
+  expect(tooltipText()).toBeNull();
+});
+
+test('delegated: a long touch press shows the label and swallows the click on release', async () => {
+  const { container, dispatch } = await mountDelegated();
+  let clicks = 0;
+  container.querySelector('#pin')?.addEventListener('click', () => { clicks += 1; });
+  await dispatch('pin', pointer('pointerdown', { pointerType: 'touch' }));
+  await wait(650);
+  expect(tooltipText()).toBe('Pin it');
+  await dispatch('pin', pointer('pointerup', { pointerType: 'touch' }));
+  await dispatch('pin', new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  expect(clicks).toBe(0);
+  await wait(1700);
+  expect(tooltipText()).toBeNull();
+  await dispatch('pin', pointer('pointerdown', { pointerType: 'touch' }));
+  await dispatch('pin', pointer('pointerup', { pointerType: 'touch' }));
+  await dispatch('pin', new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  expect(clicks).toBe(1);
 });

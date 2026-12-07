@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import express from 'express';
 import request from 'supertest';
-import { registerCommonRequestMiddleware } from '../opencode/core-routes.js';
+import { registerCommonRequestMiddleware } from '../server-frame/core-routes.js';
 import { registerSessionProjectRoutes } from './session-directory.js';
 
 const fixture = (overrides = {}) => {
@@ -23,6 +23,15 @@ const fixture = (overrides = {}) => {
   const adopt = (directory = '/outside') => request(app).post('/api/projects/session-directory').send({ sessionId: 'one', directory });
   return { projects, deps, adopt };
 };
+
+const alias = '/tmp/outside';
+const canonical = '/private/tmp/outside';
+const symlinked = (overrides) => fixture({
+  validateDirectoryPath: async (directory) => ({ ok: true, directory: directory.replace(/^\/tmp\//, '/private/tmp/') }),
+  resolveSessionDirectory: async () => alias,
+  moveSession: vi.fn(async () => {}),
+  ...overrides,
+});
 
 describe('session destination project registration', () => {
   it('registers an allowed destination once without activating it', async () => {
@@ -106,10 +115,45 @@ describe('session destination project registration', () => {
     expect(f.projects).toHaveLength(1);
   });
 
+  it('moves a session recorded under a symlinked spelling of the folder to its canonical path', async () => {
+    const f = symlinked();
+    const response = await f.adopt(alias).expect(200);
+    expect(response.body).toMatchObject({ directory: canonical, project: { path: canonical } });
+    expect(f.deps.moveSession).toHaveBeenCalledWith('one', canonical);
+  });
+
+  it.each([alias, canonical])('names %s when that folder needs approval before a move', async (untrusted) => {
+    const f = symlinked({
+      openCodeTrust: { assess: async (directory) => ({ trusted: directory !== untrusted, assessment: { directory } }) },
+    });
+
+    const response = await f.adopt(alias).expect(403);
+    expect(response.body).toEqual({ code: 'opencode_trust_required', directory: untrusted });
+    expect(f.projects.map((project) => project.path)).toEqual(['/kept']);
+    expect(f.deps.moveSession).not.toHaveBeenCalled();
+  });
+
+  it('does not undo a move made while the symlinked spelling was being registered', async () => {
+    const recorded = [alias, '/elsewhere'];
+    const f = symlinked({ resolveSessionDirectory: async () => recorded.shift() });
+    await f.adopt(alias).expect(409);
+    expect(f.deps.moveSession).not.toHaveBeenCalled();
+  });
+
+  it('does not move a session already recorded under its canonical path', async () => {
+    const moveSession = vi.fn(async () => {});
+    const f = fixture({ moveSession });
+    const response = await f.adopt().expect(200);
+    expect(response.body.directory).toBe('/outside');
+    expect(moveSession).not.toHaveBeenCalled();
+  });
+
   it('rejects an old destination and failed writes without reporting success', async () => {
-    const moved = fixture({ resolveSessionDirectory: async () => '/new' });
+    const moveSession = vi.fn(async () => {});
+    const moved = fixture({ resolveSessionDirectory: async () => '/new', moveSession });
     await moved.adopt().expect(409);
     expect(moved.deps.registerSessionProject).not.toHaveBeenCalled();
+    expect(moveSession).not.toHaveBeenCalled();
     const failed = fixture({ registerSessionProject: async () => { throw new Error('disk full'); } });
     await failed.adopt().expect(503);
     expect(failed.projects).toHaveLength(1);

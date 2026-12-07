@@ -32,18 +32,13 @@ import { updateDesktopSettings } from '@/lib/persistence';
 import { useInputHistoryStore } from '@/stores/useInputHistoryStore';
 import { useMessageQueueStore, type FollowUpBehavior } from '@/stores/messageQueueStore';
 import { selectSafetyNetAvailable, useRoutingStore } from '@/stores/useRoutingStore';
-import { DEFAULT_SELECTION_APPROVAL_TEXT, useUIStore, type LargeTextPasteBehavior } from '@/stores/useUIStore';
+import { DEFAULT_SELECTION_APPROVAL_TEXT, useUIStore, type ChatWidth, type DocumentAttachBehavior, type LargeTextPasteBehavior } from '@/stores/useUIStore';
 
 import { MessageSearchSettings } from './MessageSearchSettings';
 import { SessionGoalCheckerField, SessionGoalMaxTurnsField } from './SessionGoalCheckerField';
 import { chatSettingsTabAnchors, useChatSettingsTabStore, type ChatSettingsTab } from './chatSettingsTabs';
 
 type ChipOption<T extends string> = { id: T; labelKey: I18nKey };
-
-const ACTIVITY_RENDER_MODE_OPTIONS: ChipOption<'collapsed' | 'summary'>[] = [
-  { id: 'collapsed', labelKey: 'settings.openchamber.visual.option.activityRenderMode.collapsed.label' },
-  { id: 'summary', labelKey: 'settings.openchamber.visual.option.activityRenderMode.summary.label' },
-];
 
 const USER_MESSAGE_RENDERING_OPTIONS: ChipOption<'markdown' | 'plain'>[] = [
   { id: 'markdown', labelKey: 'settings.openchamber.visual.option.userMessageRendering.markdown.label' },
@@ -61,9 +56,19 @@ const DIFF_LAYOUT_OPTIONS: ChipOption<'dynamic' | 'inline' | 'side-by-side'>[] =
   { id: 'side-by-side', labelKey: 'settings.openchamber.visual.option.diffLayout.sideBySide.label' },
 ];
 
+const CHAT_WIDTH_OPTIONS: ChipOption<ChatWidth>[] = [
+  { id: 'default', labelKey: 'settings.openchamber.visual.option.chatWidth.default.label' },
+  { id: 'wider', labelKey: 'settings.openchamber.visual.option.chatWidth.wider.label' },
+];
+
 const FOLLOW_UP_BEHAVIOR_OPTIONS: ChipOption<FollowUpBehavior>[] = [
   { id: 'steer', labelKey: 'settings.openchamber.visual.option.followUpBehavior.steer.label' },
   { id: 'queue', labelKey: 'settings.openchamber.visual.option.followUpBehavior.queue.label' },
+];
+
+const QUESTIONS_PLACEMENT_OPTIONS: ChipOption<'popup' | 'chat'>[] = [
+  { id: 'popup', labelKey: 'settings.openchamber.visual.option.questionsPlacement.popup.label' },
+  { id: 'chat', labelKey: 'settings.openchamber.visual.option.questionsPlacement.chat.label' },
 ];
 
 const INPUT_HISTORY_SCOPE_OPTIONS: ChipOption<InputHistoryScope>[] = [
@@ -78,7 +83,12 @@ const LARGE_TEXT_PASTE_BEHAVIOR_OPTIONS: ChipOption<LargeTextPasteBehavior>[] = 
   { id: 'inline-double-paste', labelKey: 'settings.openchamber.visual.option.largeTextPaste.inlineDoublePaste.label' },
 ];
 
-/** A sub-option that only matters while the option above it is on. */
+const DOCUMENT_ATTACH_BEHAVIOR_OPTIONS: ChipOption<DocumentAttachBehavior>[] = [
+  { id: 'ask', labelKey: 'settings.openchamber.visual.option.documentAttach.ask.label' },
+  { id: 'save', labelKey: 'settings.openchamber.visual.option.documentAttach.save.label' },
+  { id: 'convert', labelKey: 'settings.openchamber.visual.option.documentAttach.convert.label' },
+];
+
 const NESTED_OPTION_CLASS = 'ps-6';
 
 const useChipOptions = <T extends string>(options: ChipOption<T>[]) => {
@@ -86,7 +96,6 @@ const useChipOptions = <T extends string>(options: ChipOption<T>[]) => {
   return React.useMemo(() => options.map((option) => ({ value: option.id, label: t(option.labelKey) })), [options, t]);
 };
 
-/** How the transcript reads: agent activity, layout, formatting, search. */
 const SelectionApprovalField: React.FC = () => {
   const { t } = useI18n();
   const selectionApprovalText = useUIStore((state) => state.selectionApprovalText);
@@ -114,8 +123,6 @@ const SelectionApprovalField: React.FC = () => {
 const MessagesTab: React.FC = () => {
   const { t } = useI18n();
   const isVSCode = isVSCodeRuntime();
-  const activityRenderMode = useUIStore((state) => state.activityRenderMode);
-  const setActivityRenderMode = useUIStore((state) => state.setActivityRenderMode);
   const showReasoningTraces = useUIStore((state) => state.showReasoningTraces);
   const setShowReasoningTraces = useUIStore((state) => state.setShowReasoningTraces);
   const collapsibleThinkingBlocks = useUIStore((state) => state.collapsibleThinkingBlocks);
@@ -124,12 +131,12 @@ const MessagesTab: React.FC = () => {
   const setExpandReasoningWhileStreaming = useUIStore((state) => state.setExpandReasoningWhileStreaming);
   const showToolFileIcons = useUIStore((state) => state.showToolFileIcons);
   const setShowToolFileIcons = useUIStore((state) => state.setShowToolFileIcons);
+  const keepEarlierReplies = useUIStore((state) => state.keepEarlierReplies);
+  const setKeepEarlierReplies = useUIStore((state) => state.setKeepEarlierReplies);
   const showTurnChangedFiles = useUIStore((state) => state.showTurnChangedFiles);
   const setShowTurnChangedFiles = useUIStore((state) => state.setShowTurnChangedFiles);
-  const streamingAutoFollowEnabled = useUIStore((state) => state.streamingAutoFollowEnabled);
-  const setStreamingAutoFollowEnabled = useUIStore((state) => state.setStreamingAutoFollowEnabled);
-  const wideChatLayoutEnabled = useUIStore((state) => state.wideChatLayoutEnabled);
-  const setWideChatLayoutEnabled = useUIStore((state) => state.setWideChatLayoutEnabled);
+  const chatWidth = useUIStore((state) => state.chatWidth);
+  const setChatWidth = useUIStore((state) => state.setChatWidth);
   const promptNavigatorEnabled = useUIStore((state) => state.promptNavigatorEnabled);
   const setPromptNavigatorEnabled = useUIStore((state) => state.setPromptNavigatorEnabled);
   const collapsibleUserMessages = useUIStore((state) => state.collapsibleUserMessages);
@@ -150,29 +157,14 @@ const MessagesTab: React.FC = () => {
   const setTableCellWrap = useUIStore((state) => state.setTableCellWrap);
   const copyMessagesAsPlainText = useUIStore((state) => state.copyMessagesAsPlainText);
   const setCopyMessagesAsPlainText = useUIStore((state) => state.setCopyMessagesAsPlainText);
-  const activityOptions = useChipOptions(ACTIVITY_RENDER_MODE_OPTIONS);
   const userMessageOptions = useChipOptions(USER_MESSAGE_RENDERING_OPTIONS);
   const mermaidOptions = useChipOptions(MERMAID_RENDERING_OPTIONS);
   const diffLayoutOptions = useChipOptions(DIFF_LAYOUT_OPTIONS);
-
-  const handleActivityRenderModeChange = (mode: 'collapsed' | 'summary') => {
-    setActivityRenderMode(mode);
-    // A stored legacy 'sorted' chat mode reads as Collapsed until the user
-    // picks a mode here; retire it so the choice sticks.
-    void updateDesktopSettings({ activityRenderMode: mode, chatRenderMode: 'live' });
-  };
+  const chatWidthOptions = useChipOptions(CHAT_WIDTH_OPTIONS);
 
   return (
     <>
       <SettingsSection title={t('settings.layout.chat.section.activity')} contentClassName="space-y-3">
-        <SettingsFieldRow label={t('settings.openchamber.visual.section.activityDefault')} settingsItem="chat.activity-default">
-          <SettingsChipGroup
-            value={activityRenderMode}
-            options={activityOptions}
-            onChange={handleActivityRenderModeChange}
-            aria-label={t('settings.openchamber.visual.section.activityDefaultAria')}
-          />
-        </SettingsFieldRow>
         <div className={SETTINGS_OPTION_STACK_CLASS} data-settings-item="chat.reasoning">
           <SettingsCheckboxRow
             checked={showReasoningTraces}
@@ -190,7 +182,6 @@ const MessagesTab: React.FC = () => {
               className={NESTED_OPTION_CLASS}
             />
           ) : null}
-          {/* Only a collapsible block can fold while it streams. */}
           {showReasoningTraces && collapsibleThinkingBlocks ? (
             <SettingsCheckboxRow
               checked={expandReasoningWhileStreaming}
@@ -212,6 +203,17 @@ const MessagesTab: React.FC = () => {
             settingsItem="chat.tool-file-icons"
           />
           <SettingsCheckboxRow
+            checked={keepEarlierReplies}
+            onChange={(enabled) => {
+              setKeepEarlierReplies(enabled);
+              void updateDesktopSettings({ keepEarlierReplies: enabled });
+            }}
+            label={t('settings.openchamber.visual.field.keepEarlierReplies')}
+            ariaLabel={t('settings.openchamber.visual.field.keepEarlierReplies')}
+            info={t('settings.openchamber.visual.field.keepEarlierRepliesInfo')}
+            settingsItem="chat.keep-earlier-replies"
+          />
+          <SettingsCheckboxRow
             checked={showTurnChangedFiles}
             onChange={(enabled) => {
               setShowTurnChangedFiles(enabled);
@@ -227,68 +229,64 @@ const MessagesTab: React.FC = () => {
       <SettingsSection
         title={t('settings.layout.chat.section.reading')}
         settingsItem="chat.message-appearance"
-        contentClassName={SETTINGS_OPTION_STACK_CLASS}
+        contentClassName="space-y-3"
       >
-        <SettingsCheckboxRow
-          checked={wideChatLayoutEnabled}
-          onChange={(enabled) => {
-            setWideChatLayoutEnabled(enabled);
-            void updateDesktopSettings({ wideChatLayoutEnabled: enabled });
-          }}
-          label={t('settings.openchamber.visual.field.wideChatLayout')}
-          ariaLabel={t('settings.openchamber.visual.field.wideChatLayoutAria')}
-          settingsItem="chat.wide-layout"
-        />
-        <SettingsCheckboxRow
-          checked={streamingAutoFollowEnabled}
-          onChange={setStreamingAutoFollowEnabled}
-          label={t('settings.openchamber.visual.field.streamingAutoFollow')}
-          ariaLabel={t('settings.openchamber.visual.field.streamingAutoFollowAria')}
-          info={t('settings.openchamber.visual.field.streamingAutoFollowInfo')}
-          settingsItem="chat.streaming-auto-follow"
-        />
-        <SettingsCheckboxRow
-          checked={collapsibleUserMessages}
-          onChange={(enabled) => {
-            setCollapsibleUserMessages(enabled);
-            void updateDesktopSettings({ collapsibleUserMessages: enabled });
-          }}
-          label={t('settings.openchamber.visual.field.collapsibleUserMessages')}
-          ariaLabel={t('settings.openchamber.visual.field.collapsibleUserMessagesAria')}
-          settingsItem="chat.collapsible-user-messages"
-        />
-        <SettingsCheckboxRow
-          checked={stickyUserHeader}
-          onChange={(enabled) => {
-            setStickyUserHeader(enabled);
-            void updateDesktopSettings({ stickyUserHeader: enabled });
-          }}
-          label={t('settings.openchamber.visual.field.stickyUserHeader')}
-          ariaLabel={t('settings.openchamber.visual.field.stickyUserHeaderAria')}
-          settingsItem="chat.sticky-user-header"
-        />
-        <SettingsCheckboxRow
-          checked={promptNavigatorEnabled}
-          onChange={(enabled) => {
-            setPromptNavigatorEnabled(enabled);
-            void updateDesktopSettings({ promptNavigatorEnabled: enabled });
-          }}
-          label={t('settings.openchamber.visual.field.promptNavigatorEnabled')}
-          ariaLabel={t('settings.openchamber.visual.field.promptNavigatorEnabledAria')}
-          settingsItem="chat.prompt-navigator"
-        />
-        <SettingsCheckboxRow
-          checked={showSplitAssistantMessageActions}
-          onChange={(enabled) => {
-            setShowSplitAssistantMessageActions(enabled);
-            void updateDesktopSettings({ showSplitAssistantMessageActions: enabled });
-          }}
-          label={t('settings.openchamber.visual.field.showSplitAssistantMessageActions')}
-          ariaLabel={t('settings.openchamber.visual.field.showSplitAssistantMessageActionsAria')}
-          info={t('settings.openchamber.visual.field.showSplitAssistantMessageActionsTooltip')}
-          settingsItem="chat.inline-assistant-actions"
-        />
-        <SelectionApprovalField />
+        <SettingsFieldRow
+          label={t('settings.openchamber.visual.field.chatWidth')}
+          info={t('settings.openchamber.visual.field.chatWidthInfo')}
+          settingsItem="chat.width"
+        >
+          <SettingsChipGroup
+            value={chatWidth}
+            options={chatWidthOptions}
+            onChange={setChatWidth}
+            aria-label={t('settings.openchamber.visual.field.chatWidth')}
+          />
+        </SettingsFieldRow>
+        <div className={SETTINGS_OPTION_STACK_CLASS}>
+          <SettingsCheckboxRow
+            checked={collapsibleUserMessages}
+            onChange={(enabled) => {
+              setCollapsibleUserMessages(enabled);
+              void updateDesktopSettings({ collapsibleUserMessages: enabled });
+            }}
+            label={t('settings.openchamber.visual.field.collapsibleUserMessages')}
+            ariaLabel={t('settings.openchamber.visual.field.collapsibleUserMessagesAria')}
+            settingsItem="chat.collapsible-user-messages"
+          />
+          <SettingsCheckboxRow
+            checked={stickyUserHeader}
+            onChange={(enabled) => {
+              setStickyUserHeader(enabled);
+              void updateDesktopSettings({ stickyUserHeader: enabled });
+            }}
+            label={t('settings.openchamber.visual.field.stickyUserHeader')}
+            ariaLabel={t('settings.openchamber.visual.field.stickyUserHeaderAria')}
+            settingsItem="chat.sticky-user-header"
+          />
+          <SettingsCheckboxRow
+            checked={promptNavigatorEnabled}
+            onChange={(enabled) => {
+              setPromptNavigatorEnabled(enabled);
+              void updateDesktopSettings({ promptNavigatorEnabled: enabled });
+            }}
+            label={t('settings.openchamber.visual.field.promptNavigatorEnabled')}
+            ariaLabel={t('settings.openchamber.visual.field.promptNavigatorEnabledAria')}
+            settingsItem="chat.prompt-navigator"
+          />
+          <SettingsCheckboxRow
+            checked={showSplitAssistantMessageActions}
+            onChange={(enabled) => {
+              setShowSplitAssistantMessageActions(enabled);
+              void updateDesktopSettings({ showSplitAssistantMessageActions: enabled });
+            }}
+            label={t('settings.openchamber.visual.field.showSplitAssistantMessageActions')}
+            ariaLabel={t('settings.openchamber.visual.field.showSplitAssistantMessageActionsAria')}
+            info={t('settings.openchamber.visual.field.showSplitAssistantMessageActionsTooltip')}
+            settingsItem="chat.inline-assistant-actions"
+          />
+          <SelectionApprovalField />
+        </div>
       </SettingsSection>
 
       <SettingsSection title={t('settings.layout.chat.section.formatting')} contentClassName="space-y-3">
@@ -358,7 +356,6 @@ const MessagesTab: React.FC = () => {
   );
 };
 
-/** Typing and sending: the send key, follow-ups, pastes, drafts, history. */
 const ComposerTab: React.FC = () => {
   const { t } = useI18n();
   const { isMobile } = useDeviceInfo();
@@ -372,17 +369,24 @@ const ComposerTab: React.FC = () => {
   const setFollowUpBehavior = useMessageQueueStore((state) => state.setFollowUpBehavior);
   const largeTextPasteBehavior = useUIStore((state) => state.largeTextPasteBehavior);
   const setLargeTextPasteBehavior = useUIStore((state) => state.setLargeTextPasteBehavior);
+  const documentAttachBehavior = useUIStore((state) => state.documentAttachBehavior);
+  const setDocumentAttachBehavior = useUIStore((state) => state.setDocumentAttachBehavior);
   const allowPromptingSubagentSessions = useUIStore((state) => state.allowPromptingSubagentSessions);
   const setAllowPromptingSubagentSessions = useUIStore((state) => state.setAllowPromptingSubagentSessions);
   const savePastedImagesAsFiles = useUIStore((state) => state.savePastedImagesAsFiles);
   const setSavePastedImagesAsFiles = useUIStore((state) => state.setSavePastedImagesAsFiles);
+  const keepModelOnAgentSwitch = useUIStore((state) => state.keepModelOnAgentSwitch);
+  const setKeepModelOnAgentSwitch = useUIStore((state) => state.setKeepModelOnAgentSwitch);
   const inputSpellcheckEnabled = useUIStore((state) => state.inputSpellcheckEnabled);
   const setInputSpellcheckEnabled = useUIStore((state) => state.setInputSpellcheckEnabled);
   const inputHistoryScope = useInputHistoryStore((state) => state.scope);
   const inputHistoryLimit = useInputHistoryStore((state) => state.entryLimit);
   const applyInputHistoryScope = useInputHistoryStore((state) => state.applyScope);
   const applyInputHistoryLimit = useInputHistoryStore((state) => state.applyEntryLimit);
+  const questionsInChat = useUIStore((state) => state.questionsInChat);
+  const setQuestionsInChat = useUIStore((state) => state.setQuestionsInChat);
   const followUpOptions = useChipOptions(FOLLOW_UP_BEHAVIOR_OPTIONS);
+  const questionsPlacementOptions = useChipOptions(QUESTIONS_PLACEMENT_OPTIONS);
   const historyScopeOptions = useChipOptions(INPUT_HISTORY_SCOPE_OPTIONS);
   const enterSendSelected = enterToSendConfigured ? enterToSend : !isMobile;
 
@@ -410,7 +414,6 @@ const ComposerTab: React.FC = () => {
     <>
       <SettingsSection title={t('settings.layout.chat.section.sending')} settingsItem="chat.composer" contentClassName="space-y-5">
         <div>
-          {/* Phones send with the keyboard's own button, so there is no send key to pick. */}
           {isMobile ? null : (
             <SettingsFieldRow
               label={t('settings.openchamber.visual.field.enterToSend')}
@@ -449,6 +452,18 @@ const ComposerTab: React.FC = () => {
               aria-label={t('settings.openchamber.visual.section.followUpBehaviorAria')}
             />
           </SettingsFieldRow>
+          <SettingsFieldRow
+            label={t('settings.openchamber.visual.field.questionsPlacement')}
+            info={t('settings.openchamber.visual.field.questionsPlacementInfo')}
+            settingsItem="chat.questions-placement"
+          >
+            <SettingsChipGroup
+              value={questionsInChat ? 'chat' : 'popup'}
+              options={questionsPlacementOptions}
+              onChange={(value) => setQuestionsInChat(value === 'chat')}
+              aria-label={t('settings.openchamber.visual.field.questionsPlacement')}
+            />
+          </SettingsFieldRow>
         </div>
         <SettingsControlGroup
           title={t('settings.openchamber.visual.field.largeTextPaste')}
@@ -463,6 +478,23 @@ const ComposerTab: React.FC = () => {
                 onSelect={() => setLargeTextPasteBehavior(option.id)}
                 label={t(option.labelKey)}
                 ariaLabel={t('settings.openchamber.visual.field.largeTextPasteOptionAria', { option: t(option.labelKey) })}
+              />
+            ))}
+          </SettingsRadioGroup>
+        </SettingsControlGroup>
+        <SettingsControlGroup
+          title={t('settings.openchamber.visual.field.documentAttach')}
+          info={t('settings.openchamber.visual.field.documentAttachHint')}
+          settingsItem="chat.document-attach"
+        >
+          <SettingsRadioGroup aria-label={t('settings.openchamber.visual.field.documentAttachAria')}>
+            {DOCUMENT_ATTACH_BEHAVIOR_OPTIONS.map((option) => (
+              <SettingsRadioOption
+                key={option.id}
+                selected={documentAttachBehavior === option.id}
+                onSelect={() => setDocumentAttachBehavior(option.id)}
+                label={t(option.labelKey)}
+                ariaLabel={t('settings.openchamber.visual.field.documentAttachOptionAria', { option: t(option.labelKey) })}
               />
             ))}
           </SettingsRadioGroup>
@@ -484,6 +516,17 @@ const ComposerTab: React.FC = () => {
             settingsItem="chat.save-pasted-images"
           />
         </div>
+      </SettingsSection>
+
+      <SettingsSection title={t('settings.layout.chat.section.agentSwitching')}>
+        <SettingsCheckboxRow
+          checked={keepModelOnAgentSwitch}
+          onChange={setKeepModelOnAgentSwitch}
+          label={t('settings.openchamber.visual.field.keepModelOnAgentSwitch')}
+          ariaLabel={t('settings.openchamber.visual.field.keepModelOnAgentSwitch')}
+          info={t('settings.openchamber.visual.field.keepModelOnAgentSwitchInfo')}
+          settingsItem="chat.keep-model-on-agent-switch"
+        />
       </SettingsSection>
 
       <SettingsSection title={t('settings.layout.chat.section.draftsAndHistory')} contentClassName="space-y-3">
@@ -519,7 +562,6 @@ const ComposerTab: React.FC = () => {
           </SettingsFieldRow>
           <SettingsFieldRow
             label={t('settings.openchamber.visual.field.inputHistoryLimit')}
-            // Lowering the number drops prompts for good, so this stays visible.
             description={t('settings.openchamber.visual.field.inputHistoryLimitDescription')}
             settingsItem="chat.input-history-limit"
           >
@@ -545,7 +587,6 @@ const ComposerTab: React.FC = () => {
   );
 };
 
-/** What OpenChamber adds around a session: starters, recaps, reviews, goals. */
 const AssistanceTab: React.FC = () => {
   const { t } = useI18n();
   const isVSCode = isVSCodeRuntime();
@@ -596,9 +637,6 @@ const AssistanceTab: React.FC = () => {
           ariaLabel={t('settings.openchamber.visual.field.sessionSuggestionAria')}
           settingsItem="chat.session-suggestion"
         />
-        {/* Jev runs on the OpenChamber server, which VS Code does not have.
-            The line naming who decides sits under the label, so it reads as
-            part of this option rather than text between two checkboxes. */}
         {isVSCode ? null : (
           <SettingsCheckboxRow
             checked={jevAvailable && sessionReviewOfferEnabled}
@@ -613,7 +651,6 @@ const AssistanceTab: React.FC = () => {
         )}
       </SettingsSection>
 
-      {/* The goal loop runs in the web server; VS Code only renders goal state. */}
       {isVSCode ? null : (
         <SettingsSection
           title={t('settings.openchamber.visual.goal.sectionTitle')}
@@ -642,8 +679,6 @@ const AssistanceTab: React.FC = () => {
               )}
               settingsItem="chat.session-goal-budget"
             >
-              {/* The field keeps its place while the budget is off, so
-                  turning it on does not move the rows around it. */}
               <NumberInput
                 value={sessionGoalDefaultBudget}
                 onValueChange={(value) => {
@@ -666,12 +701,6 @@ const AssistanceTab: React.FC = () => {
   );
 };
 
-/**
- * Settings → Chat. Three tabs split what used to be one long page: how the
- * transcript reads, how the composer sends, and what OpenChamber adds around
- * a session. The tab lives in `chatSettingsTabs.ts`, so a search result can
- * open the tab that holds its target.
- */
 export const ChatSettings: React.FC = () => {
   const { t } = useI18n();
   const tab = useChatSettingsTabStore((state) => state.tab);

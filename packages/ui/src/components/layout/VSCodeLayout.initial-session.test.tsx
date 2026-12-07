@@ -10,7 +10,7 @@ import { opencodeClient } from '@/lib/opencode/client';
 
 const browser = new Window({ url: 'http://localhost' });
 const originals = new Map<string, PropertyDescriptor | undefined>();
-for (const [key, value] of Object.entries({ window: browser, document: browser.document, Event: browser.Event, CustomEvent: browser.CustomEvent, localStorage: browser.localStorage, navigator: browser.navigator, ResizeObserver: browser.ResizeObserver, IS_REACT_ACT_ENVIRONMENT: true })) {
+for (const [key, value] of Object.entries({ window: browser, document: browser.document, Event: browser.Event, CustomEvent: browser.CustomEvent, Element: browser.Element, HTMLElement: browser.HTMLElement, localStorage: browser.localStorage, navigator: browser.navigator, ResizeObserver: browser.ResizeObserver, IS_REACT_ACT_ENVIRONMENT: true })) {
   originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
   Object.defineProperty(globalThis, key, { value, configurable: true });
 }
@@ -76,6 +76,8 @@ const { useSessionUIStore: sessionUI } = await import('@/sync/session-ui-store')
 const { useGlobalSessionsStore } = await import('@/stores/useGlobalSessionsStore');
 useGlobalSessionsStore.setState({ activeSessions: [first, second], archivedSessions: [], entityById: new Map([[first.id, first], [second.id, second]]) });
 const childStores = new ChildStoreManager();
+const { setActionRefs } = await import('@/sync/session-actions');
+setActionRefs(childStores, () => rootDirectory);
 const reads: Array<{ id: string; directory: string | null | undefined }> = [];
 const loader = new SessionMessageLoader(childStores, {
   runtimeKey: getRuntimeKey(),

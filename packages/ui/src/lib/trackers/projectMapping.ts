@@ -1,6 +1,9 @@
 import type { TrackerContainer, TrackerMappingResult } from './types';
 
-/** The project an item's container (a Linear team) maps to, else the default project; null when neither is set. */
+export function trackerProjectContainers<T extends TrackerContainer>(containers: readonly T[]): T[] {
+  return containers.filter((container) => (container.kind ?? 'project') === 'project');
+}
+
 export function resolveTrackerMappedProjectPath(
   mapping: TrackerMappingResult | null | undefined,
   container: TrackerContainer | null | undefined,
@@ -8,7 +11,11 @@ export function resolveTrackerMappedProjectPath(
   if (!mapping || mapping.connected === false) {
     return null;
   }
-  const containers = mapping.containers;
+  const defaultPath = mapping.defaultProjectPath?.trim() || null;
+  if (container?.kind === 'board' || container?.kind === 'sprint') {
+    return defaultPath;
+  }
+  const containers = trackerProjectContainers(mapping.containers);
   if (container?.id) {
     const byId = containers.find((entry) => entry.id === container.id);
     if (byId?.projectPath) {
@@ -21,5 +28,5 @@ export function resolveTrackerMappedProjectPath(
       return byKey.projectPath;
     }
   }
-  return mapping.defaultProjectPath?.trim() || null;
+  return defaultPath;
 }

@@ -1,15 +1,13 @@
-/**
- * A gap in the live event stream: a reconnect after a disconnect, or a
- * transport switch. Events sent during it may be lost, so readers that rely on
- * the stream to stay current (the global session list) read once after it,
- * instead of polling while the stream is healthy.
- */
 
 type StreamGapListener = (runtimeKey: string) => void
 
 const listeners = new Set<StreamGapListener>()
+let revision = 0
+
+export const streamGapRevision = (): number => revision
 
 export function notifyStreamGap(runtimeKey: string): void {
+  revision += 1
   for (const listener of listeners) listener(runtimeKey)
 }
 

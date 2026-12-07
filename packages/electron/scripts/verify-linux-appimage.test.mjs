@@ -17,8 +17,7 @@ const writeElf = (filePath, architecture) => {
 const writeIcon = (root, relativePath) => {
   fs.mkdirSync(path.dirname(path.join(root, relativePath)), { recursive: true });
   fs.writeFileSync(path.join(root, relativePath), 'icon');
-  fs.rmSync(path.join(root, '.DirIcon'), { force: true });
-  fs.symlinkSync(relativePath, path.join(root, '.DirIcon'));
+  fs.copyFileSync(path.join(root, relativePath), path.join(root, '.DirIcon'));
 };
 
 const createPayload = () => {
@@ -27,9 +26,8 @@ const createPayload = () => {
     '[Desktop Entry]', 'Name=openflow', 'Exec=AppRun --no-sandbox %U', 'Icon=openflow', 'StartupWMClass=openflow', '',
   ].join('\n'));
   writeElf(path.join(root, 'openflow'), 'x64');
-  writeElf(path.join(root, 'resources/opencode-cli/ocf'), 'x64');
   writeElf(path.join(root, 'resources/ripgrep/rg'), 'x64');
-  for (const name of ['pty.node', 'sherpa-onnx.node']) {
+  for (const name of ['pty.node', 'sherpa-onnx.node', 'piper-phonemize.node']) {
     writeElf(path.join(root, 'resources/app.asar.unpacked/node_modules', name), 'x64');
   }
   writeIcon(root, 'usr/share/icons/hicolor/512x512/apps/openflow.png');
@@ -40,7 +38,7 @@ const verify = (root) => verifyExtractedPayload({
   root,
   targetArchitecture: 'x64',
   expectedOpenCodeVersion: '1.17.18',
-  runCliVersion: () => '1.17.18',
+  checkOpenCodeServer: () => ({ version: '1.17.18' }),
 });
 
 test('reads supported ELF architectures', () => {
@@ -67,9 +65,9 @@ test('verifies identity, version, and native payload architecture', () => {
       root,
       targetArchitecture: 'x64',
       expectedOpenCodeVersion: '1.17.18',
-      runCliVersion: () => '1.17.18',
+      checkOpenCodeServer: () => ({ version: '1.17.18' }),
     });
-    assert.equal(result.nativeModuleCount, 2);
+    assert.equal(result.nativeModuleCount, 3);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -83,28 +81,28 @@ test('fails on a missing native module', () => {
       root,
       targetArchitecture: 'x64',
       expectedOpenCodeVersion: '1.17.18',
-      runCliVersion: () => '1.17.18',
+      checkOpenCodeServer: () => ({ version: '1.17.18' }),
     }), /Missing packaged native module: pty\.node/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('fails on wrong CLI version or native architecture', () => {
+test('fails on a failed bundled server check or native architecture', () => {
   const root = createPayload();
   try {
     assert.throws(() => verifyExtractedPayload({
       root,
       targetArchitecture: 'x64',
       expectedOpenCodeVersion: '1.17.18',
-      runCliVersion: () => '1.17.17',
-    }), /OpenCode CLI version mismatch/);
+      checkOpenCodeServer: () => { throw new Error('Bundled OpenCode server reports 1.17.17, expected 1.17.18'); },
+    }), /Bundled OpenCode server reports 1\.17\.17/);
     writeElf(path.join(root, 'resources/app.asar.unpacked/node_modules/pty.node'), 'arm64');
     assert.throws(() => verifyExtractedPayload({
       root,
       targetArchitecture: 'x64',
       expectedOpenCodeVersion: '1.17.18',
-      runCliVersion: () => '1.17.18',
+      checkOpenCodeServer: () => ({ version: '1.17.18' }),
     }), /Native module architecture mismatch/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -116,7 +114,7 @@ test('accepts a scalable theme icon', () => {
   try {
     fs.rmSync(path.join(root, 'usr/share/icons/hicolor/512x512'), { recursive: true });
     writeIcon(root, 'usr/share/icons/hicolor/scalable/apps/openflow.svg');
-    assert.equal(verify(root).nativeModuleCount, 2);
+    assert.equal(verify(root).nativeModuleCount, 3);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -138,11 +136,13 @@ test('fails when the theme cannot resolve Icon=openflow', () => {
   }
 });
 
-test('fails when .DirIcon is dangling', () => {
+test('fails when .DirIcon does not resolve', () => {
   const root = createPayload();
   try {
     fs.rmSync(path.join(root, '.DirIcon'));
-    fs.symlinkSync('usr/share/icons/hicolor/scalable/openflow.svg', path.join(root, '.DirIcon'));
+    if (process.platform !== 'win32') {
+      fs.symlinkSync('usr/share/icons/hicolor/scalable/openflow.svg', path.join(root, '.DirIcon'));
+    }
     assert.throws(() => verify(root), /\.DirIcon does not resolve/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

@@ -1,35 +1,16 @@
 import { hostTurnStart, type SessionTurnStart, type SyncEvent } from '@/lib/opencode/events';
 import { opencodeClient } from '@/lib/opencode/client';
-import type { HostSessionStatusSnapshot } from '@/lib/opencode/session-status';
+import { hostSessionStatusSnapshotSchema, type HostSessionStatusSnapshot } from '@/lib/opencode/session-status';
 import { getRuntimeKey } from '@/lib/runtime-switch';
+import { getAllSyncSessionMap } from './sync-refs';
+import { isSpaceDirectory } from '@/lib/spaces/space-route';
 import { resolveGlobalSessionDirectory, useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
-import { applyGlobalSessionStatusEvents, hasBackgroundWork, useGlobalSessionStatusStore } from './global-session-status';
+import { applyGlobalSessionStatusEvents, hasBackgroundWork, useGlobalSessionStatusStore, watchGlobalSessionStatusWrites } from './global-session-status';
 import { readHostBlockingRequestsSnapshot } from './global-blocking-requests';
 import { applyHostTurnStarts, needsHostTurnStarts } from './session-activity-timing';
 import { seedSessionContextFromHost, sessionContextRevision } from './session-live-work';
 
-// Seeds the cross-directory status index from the host's own map.
-//
-// Directory bootstrap only runs for the directory the user is working in, so a
-// turn that was already running in another project when this client started
-// is invisible to the event stream until its next status event. The OpenChamber
-// host (web server, or the VS Code extension host) has been listening to the
-// single upstream stream the whole time and answers `/api/sessions/status` in
-// one request without creating OpenCode instances.
-//
-// The seed is strictly additive: it only adds busy entries for sessions this
-// client has not observed itself. Absence from the host map never clears
-// anything, because the map has no directory and a missing entry proves
-// nothing about a session the client already knows to be running. A live event
-// that arrives before the seed wins, since the event path records every
-// observed session and the seed skips those.
 
-// The host settles its own sessions against OpenCode's running list when its
-// stream reconnects, but a space's sessions are not in that list, so a missed
-// idle there can leave `busy` for the host's 24-hour retention. A running turn
-// refreshes its entry at every agent-loop step; an entry older than this is
-// not trusted as current activity. A genuinely long tool call
-// past this age simply waits for its next event instead of being seeded.
 export const HOST_STATUS_SEED_MAX_AGE_MS = 30 * 60_000;
 
 type SeedDependencies = {
@@ -37,11 +18,6 @@ type SeedDependencies = {
   resolveDirectory: (sessionId: string) => string | null;
 };
 
-/**
- * Turns the host snapshot into per-directory `session.status` events for the
- * sessions the client has no live observation of. Retry collapses to busy:
- * the host keeps no attempt details, and the next live event restores them.
- */
 export const buildHostStatusSeedEvents = (
   snapshot: HostSessionStatusSnapshot,
   deps: SeedDependencies,
@@ -61,12 +37,6 @@ export const buildHostStatusSeedEvents = (
   return eventsByDirectory;
 };
 
-/**
- * The host's turn starts, moved onto this device's clock. A busy entry's start
- * is its running turn's. An idle entry's is its last turn's, which counts only
- * while this device holds that turn open for background work (`isHeldHere`); otherwise the turn is over, or a newer one began that the
- * host map has not caught up with.
- */
 export const buildHostTurnStarts = (
   snapshot: HostSessionStatusSnapshot,
   isHeldHere: (sessionId: string) => boolean,
@@ -81,31 +51,145 @@ export const buildHostTurnStarts = (
   return starts;
 };
 
-/** Idle here, with background work keeping its turn open. */
 const isHeldHere = (sessionId: string, activeSessionIds: ReadonlySet<string>): boolean => (
   !activeSessionIds.has(sessionId) && hasBackgroundWork(sessionId, activeSessionIds)
 );
 
-let inFlight: Promise<void> | null = null;
+let inFlight: { runtimeKey: string; promise: Promise<void>; readAgain: boolean } | null = null;
 
-/** Fetches the host map once and seeds unobserved busy sessions. Coalesces overlapping calls. */
-export const seedGlobalSessionStatusFromHost = (): Promise<void> => {
-  if (inFlight) return inFlight;
+export const reseedGlobalSessionStatusFromHost = (): Promise<void> => {
+  if (!inFlight || inFlight.runtimeKey !== getRuntimeKey()) return seedGlobalSessionStatusFromHost();
+  inFlight.readAgain = true;
+  return inFlight.promise;
+};
+
+const readHostSnapshot = () => opencodeClient.getHostSessionStatusSnapshot();
+
+const takeBootSnapshot = (): HostSessionStatusSnapshot | null => {
+  const boot = globalThis.window?.__OPENCHAMBER_TAKE_BOOT_SESSION_STATUS__?.();
+  if (!boot) return null;
+  const parsed = hostSessionStatusSnapshotSchema.safeParse(boot);
+  return parsed.success && parsed.data.complete === true ? parsed.data : null;
+};
+
+export const BOOT_STATUS_MAX_AGE_MS = 10_000;
+export const BOOT_SESSION_STATUS_READY_EVENT = 'openchamber:boot-session-status-ready';
+export const BOOT_STATUS_ASK_MS = 15_000;
+
+const resolveSeedDirectory = (sessionId: string): string | null => {
+  const session = useGlobalSessionsStore.getState().entityById.get(sessionId);
+  if (session) return resolveGlobalSessionDirectory(session);
+  return getAllSyncSessionMap().get(sessionId)?.directory ?? null;
+};
+
+type BootStatusSeed = { apply: () => void; finish: () => Promise<void>; dispose: () => void };
+
+const pushStatus = (eventsByDirectory: Map<string, SyncEvent[]>, directory: string, sessionID: string, type: 'busy' | 'idle') => {
+  const events = eventsByDirectory.get(directory) ?? [];
+  events.push({ type: 'session.status', properties: { sessionID, status: { type } } });
+  eventsByDirectory.set(directory, events);
+};
+
+export const createBootStatusSeed = (now = Date.now, elapsed = () => performance.now()): BootStatusSeed => {
   const runtimeKey = getRuntimeKey();
+  const startedAt = elapsed();
+  const applied = new Map<string, string>();
+  let writes: ReturnType<typeof watchGlobalSessionStatusWrites> | null = null;
+  let boot: { serverTime: number; left: Set<string> } | null = null;
+  let done = false;
+  const fresh = (serverTime: number) => {
+    const age = now() - serverTime;
+    return age >= 0 && age <= BOOT_STATUS_MAX_AGE_MS;
+  };
+  const apply = (): void => {
+    if (done) return;
+    if (!boot) {
+      if (elapsed() - startedAt > BOOT_STATUS_ASK_MS) {
+        done = true;
+        return;
+      }
+      const snapshot = takeBootSnapshot();
+      if (!snapshot) return;
+      const running = Object.entries(snapshot.sessions)
+        .filter(([, entry]) => (entry.status === 'busy' || entry.status === 'retry') && snapshot.serverTime - entry.lastUpdateAt <= HOST_STATUS_SEED_MAX_AGE_MS)
+        .map(([sessionId]) => sessionId);
+      boot = { serverTime: snapshot.serverTime, left: new Set(running) };
+    }
+    if (!fresh(boot.serverTime) || getRuntimeKey() !== runtimeKey) {
+      done = true;
+      return;
+    }
+    const status = useGlobalSessionStatusStore.getState();
+    const eventsByDirectory = new Map<string, SyncEvent[]>();
+    for (const sessionId of [...boot.left]) {
+      if (status.statusById.has(sessionId) || status.observedById.has(sessionId)) {
+        boot.left.delete(sessionId);
+        continue;
+      }
+      const directory = resolveSeedDirectory(sessionId);
+      if (!directory) continue;
+      boot.left.delete(sessionId);
+      applied.set(sessionId, directory);
+      pushStatus(eventsByDirectory, directory, sessionId, 'busy');
+    }
+    for (const [directory, payloads] of eventsByDirectory) applyGlobalSessionStatusEvents(directory, payloads);
+    if (eventsByDirectory.size > 0) {
+      writes ??= watchGlobalSessionStatusWrites();
+      for (const payloads of eventsByDirectory.values()) {
+        for (const payload of payloads) if (payload.type === 'session.status') writes.touched.delete(payload.properties.sessionID);
+      }
+    }
+    if (boot.left.size === 0) done = true;
+  };
+  const settle = async (): Promise<void> => {
+    if (applied.size === 0 || !writes) return;
+    const watched = writes;
+    try {
+      const active = await opencodeClient.getActiveSessionStatuses();
+      if (!active || getRuntimeKey() !== runtimeKey) return;
+      const { statusById } = useGlobalSessionStatusStore.getState();
+      const eventsByDirectory = new Map<string, SyncEvent[]>();
+      for (const [sessionId, directory] of applied) {
+        if (sessionId in active || watched.touched.has(sessionId) || isSpaceDirectory(directory)) continue;
+        if (statusById.get(sessionId)?.status.type !== 'busy') continue;
+        pushStatus(eventsByDirectory, directory, sessionId, 'idle');
+      }
+      for (const [directory, payloads] of eventsByDirectory) applyGlobalSessionStatusEvents(directory, payloads);
+    } finally {
+      watched.stop();
+    }
+  };
+  let settled: Promise<void> | null = null;
+  return {
+    apply,
+    finish: () => {
+      if (settled) return settled;
+      apply();
+      done = true;
+      settled = settle();
+      return settled;
+    },
+    dispose: () => {
+      done = true;
+      if (!settled) writes?.stop();
+    },
+  };
+};
+
+export const seedGlobalSessionStatusFromHost = (read = readHostSnapshot): Promise<void> => {
+  const runtimeKey = getRuntimeKey();
+  if (inFlight?.runtimeKey === runtimeKey) return inFlight.promise;
   const requestedAt = Date.now();
   const contextSince = sessionContextRevision();
-  inFlight = (async () => {
+  const promise: Promise<void> = (async () => {
     const snapshot = await readHostBlockingRequestsSnapshot(async () => {
-      const response = await opencodeClient.getHostSessionStatusSnapshot();
+      const response = await read();
       return getRuntimeKey() === runtimeKey ? response : null;
     }, (sessionId) => {
       const session = useGlobalSessionsStore.getState().entityById.get(sessionId);
       return session ? resolveGlobalSessionDirectory(session) : null;
     });
-    // A runtime switch between request and response clears the index; the old
-    // host's sessions must not be written into the new one.
     if (!snapshot || getRuntimeKey() !== runtimeKey) return;
-    // Turns that begin from here on, the statuses below included, are newer than the map.
     const answeredAt = Date.now();
     const status = useGlobalSessionStatusStore.getState();
     const entities = useGlobalSessionsStore.getState().entityById;
@@ -119,26 +203,28 @@ export const seedGlobalSessionStatusFromHost = (): Promise<void> => {
     for (const [directory, payloads] of events) {
       applyGlobalSessionStatusEvents(directory, payloads);
     }
-    // After the statuses: a session seeded busy just now is in its turn here.
     const { activeSessionIds } = useGlobalSessionStatusStore.getState();
     const held = new Set(Object.keys(snapshot.sessions).filter((sessionId) => isHeldHere(sessionId, activeSessionIds)));
     applyHostTurnStarts(buildHostTurnStarts(snapshot, (sessionId) => held.has(sessionId)), held, { requestedAt, answeredAt });
     if (snapshot.context) seedSessionContextFromHost(new Map(Object.entries(snapshot.context)), contextSince);
   })().finally(() => {
+    if (inFlight?.promise !== promise) return;
+    const again = inFlight.readAgain && getRuntimeKey() === runtimeKey;
     inFlight = null;
+    if (again) void seedGlobalSessionStatusFromHost().catch(() => undefined);
   });
-  return inFlight;
+  inFlight = { runtimeKey, promise, readAgain: false };
+  return promise;
 };
 
-// Long enough for the host's own status event, which carries the start of a
-// turn this device just saw begin, to make the read unnecessary.
+export const seedHostStatusWhenSessionListLoads = (): (() => void) => useGlobalSessionsStore.subscribe((state, previous) => {
+  if (!state.authoritativeSessions || previous.authoritativeSessions) return;
+  void seedGlobalSessionStatusFromHost().catch(() => undefined);
+});
+
 const TURN_START_REQUEST_DELAY_MS = 300;
 let turnStartRequest: ReturnType<typeof setTimeout> | null = null;
 
-/**
- * Asks the host for the turn starts this page lacks or stands in for. One
- * request after a short wait covers every session that asked meanwhile.
- */
 export const requestHostTurnStarts = (): void => {
   if (turnStartRequest !== null) return;
   turnStartRequest = setTimeout(() => {

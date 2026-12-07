@@ -19,6 +19,7 @@ for (const [name, value] of Object.entries({
 const { createRoot } = await import('react-dom/client');
 const { I18nProvider } = await import('@/lib/i18n');
 const { ProviderAuthMethodCards } = await import('./ProviderAuthMethodCards');
+const { ProviderAuthMethodsLoading } = await import('./ProviderAuthMethodsLoading');
 
 afterAll(async () => {
   await browser.happyDOM.close();
@@ -70,6 +71,7 @@ const render = async (input: {
         } : undefined}
         canAdd={input.canAdd ?? true}
         inUseWithoutCredential={input.inUseWithoutCredential ?? null}
+        directory={null}
         connectKey={async () => {}}
         onKeySaved={() => {}}
         onSignedIn={() => {}}
@@ -140,6 +142,27 @@ test('each card holds its own accounts and says which kind is in use', async () 
   expect(view.keyField()).toBeNull();
 });
 
+test('accounts with the same name show the day each was added', async () => {
+  // OpenCode's credential ids carry their creation time; two sign-ins to one Console workspace both carry its name.
+  const DAY = 86_400_000;
+  const noon = Math.floor(Date.now() / DAY) * DAY + DAY / 2;
+  const signIn = (addedAt: number): CredentialConnection => ({
+    type: 'credential',
+    id: `cred_${((BigInt(addedAt) * 0x1000n) & 0xffffffffffffn).toString(16).padStart(12, '0')}pg8JyxEgMM228b`,
+    label: 'Default',
+    method: 'oauth',
+  });
+  const added = (addedAt: number) => new Intl.DateTimeFormat('en-US', { dateStyle: 'medium' }).format(addedAt);
+  const view = await render({ credentials: [goKey, signIn(noon - 43 * DAY), signIn(noon - 23 * DAY)], activeId: null });
+
+  await view.click(view.card('OpenCode Console account'));
+  expect(view.host.textContent).toContain(`Signed in · added ${added(noon - 43 * DAY)}`);
+  expect(view.host.textContent).toContain(`Signed in · added ${added(noon - 23 * DAY)}`);
+
+  await view.click(view.card('API key'));
+  expect(view.host.textContent).not.toContain('API key · added');
+});
+
 test('a sign-in card with an account offers another behind Add account', async () => {
   const view = await render({ credentials: [goKey, consoleAccount], activeId: 'cred_key' });
 
@@ -192,4 +215,18 @@ test('machine credentials without a card of their kind mark the key card', async
   const view = await render({ signInMethods: [], credentials: [], inUseWithoutCredential: 'external' });
   expect(view.cards().length).toBe(1);
   expect(view.card('API key').textContent).toContain('In use');
+});
+
+test('while sign-in methods load, the section holds the place of an open API key card out of reach', async () => {
+  const { host: loaded } = await render({ signInMethods: [] });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  await act(async () => root.render(<I18nProvider><ProviderAuthMethodsLoading integrationId="opencode-go" canAdd /></I18nProvider>));
+  cleanups.push(() => { act(() => root.unmount()); host.remove(); });
+  const reserved = host.querySelector('[data-reserved-space]');
+  expect(reserved?.hasAttribute('inert')).toBe(true);
+  expect(reserved?.querySelectorAll('input').length).toBe(1);
+  expect(loaded.querySelectorAll('input').length).toBe(1);
+  expect(reserved?.querySelectorAll('*').length).toBe(loaded.querySelectorAll('*').length);
 });

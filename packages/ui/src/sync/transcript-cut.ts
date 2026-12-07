@@ -1,70 +1,132 @@
-import type { Message } from "@/lib/opencode/model"
+import { isFinalToolStatus, type Message, type Part } from "@/lib/opencode/model"
 import { readShellCompletion } from "@/lib/opencode/background-shell"
 import { readSubagentRun } from "@/lib/opencode/subagent-run"
 import { readDispatchedSessionResult } from "@/lib/opencode/dispatched-session"
 import { readWorkflowReport } from "@/lib/workflows/report"
+import { readShareAnswer } from "@/lib/share-pages/answer"
 import { isOpencodeNotFound, opencodeClient } from "@/lib/opencode/client"
-import { getRuntimeKey } from "@/lib/runtime-switch"
+import { findMessagePageItem } from "@/lib/opencode/messagePaging"
 
 export async function forkAtTranscriptCut(
   sessionID: string,
   before: string | undefined,
   directory: string | null | undefined,
-  expectedRuntimeKey: string,
+  isCurrent: () => boolean,
 ) {
   const fork = () => {
-    if (getRuntimeKey() !== expectedRuntimeKey) throw new Error("runtime changed")
+    if (!isCurrent()) throw new Error("runtime changed")
     return opencodeClient.forkSession(sessionID, { before, directory })
   }
   try {
     return await fork()
   } catch (error) {
     if (!before || !isOpencodeNotFound(error)) throw error
-    // A locally visible cut may not be persisted yet. Never widen it on retry.
     return fork()
   }
 }
 
-/**
- * Records that start something new after a turn. OpenCode 1 carried a
- * compaction and a shell run as user messages; OpenCode 2 gives them their own
- * roles, so they have to be named here or a fork after an answer copies them.
- */
 const TURN_BOUNDARY_ROLES = new Set<Message["role"]>(["user", "compaction", "shell"])
 
-export const isTurnBoundary = (message: Message): boolean =>
+const isTurnBoundary = (message: Message): boolean =>
   TURN_BOUNDARY_ROLES.has(message.role)
   || readSubagentRun(message) !== undefined
   || readShellCompletion(message) !== undefined
   || readDispatchedSessionResult(message) !== undefined
   || readWorkflowReport(message) !== undefined
+  || readShareAnswer(message) !== undefined
 
-/**
- * Where a revert or fork of a user message cuts the transcript: at the first
- * of its context carriers, so the carriers leave together with the message.
- * Cutting at the message itself would leave them in place, and the next prompt
- * would be sent with the reverted context attached a second time.
- */
 export function transcriptCutForMessage(messages: readonly Message[], messageID: string): string {
   const index = messages.findIndex((message) => message.id === messageID)
-  // Only a prompt has carriers; any other target (a subagent run report) is cut at itself.
   if (messages[index]?.role !== "user") return messageID
   let first = index
   while (first > 0 && messages[first - 1].role === "synthetic") first -= 1
   return first >= 0 ? messages[first].id : messageID
 }
 
-/**
- * Where a fork that keeps `messageID` cuts the transcript. OpenCode's fork
- * `before` leaves out the message it names, so the cut is the first record
- * after `messageID` that starts something new (a prompt with its context
- * carriers, a compaction, a shell run, a background subagent's report or
- * command's completion, a dispatched session's result or a workflow report).
- * `undefined` means nothing does: the whole transcript is copied.
- */
 export function transcriptCutAfterMessage(messages: readonly Message[], messageID: string): string | undefined {
   const index = messages.findIndex((message) => message.id === messageID)
   if (index < 0) throw new Error("Fork source message is not loaded")
   const boundary = messages.slice(index + 1).find(isTurnBoundary)
   return boundary ? transcriptCutForMessage(messages, boundary.id) : undefined
+}
+
+type TurnState = "running" | "ended" | "unknown"
+
+function completedTurnMatcher(turn: TurnState) {
+  let hasBoundary = false
+  let hasIdle = false
+  let next: Message | undefined
+  return (message: Message, parts?: readonly Part[]): "answer" | "needs-idle" | undefined => {
+    if (message.role !== "assistant") {
+      hasBoundary ||= isTurnBoundary(message)
+      hasIdle ||= message.role === "idle"
+      next = message
+      return
+    }
+    const closesTurn = hasBoundary && message.finish !== "tool-calls"
+    const matches = message.time.completed !== undefined && (turn === "ended"
+      || closesTurn
+      || (turn === "unknown" && (hasIdle || (message.finish !== "tool-calls" && message.finish !== "length"))))
+    const needsIdle = turn !== "ended" && message.finish === "length" && !hasIdle
+      && (parts === undefined || next?.role !== "user" || (message.time.streamed !== undefined
+        && parts.some((part) => part.type === "tool" && part.executed !== true && isFinalToolStatus(part.state.status))))
+    hasBoundary = false
+    hasIdle = false
+    next = undefined
+    if (!matches) return
+    return needsIdle ? "needs-idle" : "answer"
+  }
+}
+
+export function findLastCompletedTurnMessageId(messages: readonly Message[], turnRunning: boolean): string | null {
+  const matches = completedTurnMatcher(turnRunning ? "running" : "ended")
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const match = matches(messages[index])
+    if (match) return match === "answer" ? messages[index].id : null
+  }
+  return null
+}
+
+export async function readLastCompletedTurnCut(
+  sessionId: string,
+  directory: string | undefined,
+  turnRunning: boolean,
+  isCurrent: () => boolean,
+): Promise<{ before: string | undefined } | null> {
+  const match = completedTurnMatcher(turnRunning ? "running" : "unknown")
+  let head: string | undefined
+  let before: string | undefined
+  let extendsOverContext = false
+  const answer = await findMessagePageItem(sessionId, ({ info, parts }) => {
+    head ??= info.id
+    if (match(info, parts) === "answer") return true
+    if (isTurnBoundary(info)) {
+      before = info.id
+      extendsOverContext = info.role === "user"
+    } else if (extendsOverContext && info.role === "synthetic") {
+      before = info.id
+    } else {
+      extendsOverContext = false
+    }
+    return false
+  }, { order: "desc", requireComplete: true, isCurrent }, directory)
+  if (!answer) return null
+  if (before !== undefined) return { before }
+  return { before: await readFirstRecordAfter(sessionId, head ?? answer.info.id, directory, isCurrent) }
+}
+
+async function readFirstRecordAfter(
+  sessionId: string,
+  head: string,
+  directory: string | undefined,
+  isCurrent: () => boolean,
+): Promise<string | undefined> {
+  let after: string | undefined
+  const found = await findMessagePageItem(sessionId, ({ info }) => {
+    if (info.id === head) return true
+    after = info.id
+    return false
+  }, { order: "desc", requireComplete: true, isCurrent }, directory)
+  if (!found) throw new Error("Session history changed while /fork read it")
+  return after
 }

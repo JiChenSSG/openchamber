@@ -34,9 +34,10 @@ describe('Flow storage ownership', () => {
       fs.writeFileSync(path.join(sharedConfig, 'opencode.json'), original);
       fs.writeFileSync(path.join(inheritedConfig, 'opencode.json'), JSON.stringify({ model: 'private/wrong-root' }));
       const init = new URL('./flow-storage-init.js', import.meta.url).href;
-      const shared = new URL('./shared.js', import.meta.url).href;
+      const shared = new URL('./config-files.js', import.meta.url).href;
+      const register = new URL('../../../scripts/register-server-sources.mjs', import.meta.url).href;
       const source = `import ${JSON.stringify(init)}; import fs from 'node:fs'; import {getOpenCodeDataDir,OPENCODE_CONFIG_DIR,CONFIG_FILE} from ${JSON.stringify(shared)}; console.log(JSON.stringify({data:process.env.XDG_DATA_HOME,db:process.env.OPENCODE_DB,config:process.env.XDG_CONFIG_HOME,projected:getOpenCodeDataDir(),configDir:OPENCODE_CONFIG_DIR,childConfigDir:process.env.OPENCODE_CONFIG_DIR,model:JSON.parse(fs.readFileSync(CONFIG_FILE,'utf8')).model}));`;
-      const child = spawnSync(process.execPath, ['--input-type=module', '-e', source], {
+      const child = spawnSync(process.execPath, ['--import', register, '--input-type=module', '-e', source], {
         encoding: 'utf8', windowsHide: true,
         env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, OPENCHAMBER_DATA_DIR: data, XDG_DATA_HOME: path.join(root, 'original-data'), XDG_CONFIG_HOME: config, OPENCODE_CONFIG_DIR: inheritedConfig, OPENCODE_DB: path.join(root, 'original.db') },
       });

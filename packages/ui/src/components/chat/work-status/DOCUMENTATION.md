@@ -4,6 +4,155 @@ A card rendered to the right of the transcript, in the right slot it shares
 with the context panel. It reports the state of the current session, its branch, its quotas and its
 subagents.
 
+## Ownership
+
+This module owns work-status readouts, section composition and the shared row
+controls used by the desktop card and phone Status tab. Stores and sync modules
+own data fetching and reconciliation; the layout's right slot owns column width.
+
+## Invariants
+
+- The Checks dot owns its blinking subscription, so its clock redraws only the
+  dot rather than the section.
+- Loaded-skill rows include disabled installed skills, because a skill loaded
+  before being disabled must still open. Their history subscription watches parts
+  because a skill call can finish after its message arrives.
+- Installed skills resolve loaded-skill files by id, then name. The tool-reported
+  folder supplies a file before the installed list arrives; built-ins and entries
+  without a file open in Settings.
+- Session knowledge reads its server summary independently of the notes panel.
+  OpenChamber metadata, source content and memory invalidate it; whole-session
+  updates would refetch it on every step without changing its contents.
+- Linked-item summaries stay associated with their list index, because the same
+  repository thread can be linked from different instances. The session's links
+  stay observed even when its sidebar row is absent.
+- Context-source headings prioritize attached threads and pinned knowledge over
+  ambient counts, because these identify the session's chosen material. MCP
+  counts include only connected servers, which contribute context.
+- Linked rows use kind icons so agent-created links without avatars remain
+  distinguishable as issues or change requests. Identifiers and states keep their
+  space while titles truncate.
+- On the phone, opening a skill in Files switches drawer tabs without closing the
+  drawer. Copy and unlink controls have separate touch targets so a missed copy
+  cannot unlink an item.
+- Pinned-message selectors retain only pinned text. Selecting the entire parts
+  map would redraw on every stream update and retain evicted transcript parts
+  through render closures.
+- Repository readouts use the Git tab's selected nested repository while
+  navigation stays keyed to the project root. Project ownership uses the shared
+  worktree-aware resolver because worktrees can sit beside their project.
+- Changed-file rows remain hidden through bootstrap and the first successful
+  status refresh afterward, because the shared cache can hold setup-file changes
+  that the initial reset removes.
+- Cost formatting keeps 4 decimal places for budget comparisons and drops trailing
+  zeros. Recursive cost walks guard against cycles in parent links, and the own
+  cost is derived from total minus child costs so the displayed split adds up.
+- With session cost alerts on, the cost next to the context percentage turns
+  yellow at the warning amount and red at the critical one, over the same
+  rollup the breakdown tooltip shows. It is colored apart from the percentage
+  because spend and context fill are separate signals. Settings keep the
+  warning amount below the critical one (`lib/settings/DOCUMENTATION.md`).
+- The cost rollup walks the same tree as the cost alerts (`readSessionCostTree`
+  in `sync/session-event-router.ts`, over `sync/session-cost-tree.ts`): the
+  global list's active children with the spend still deferred for each record,
+  so a subagent in a folder no directory store holds counts in both, plus the
+  children only a mounted directory store holds while the global list lacks
+  them, so a subagent the list has not loaded counts in both too. The
+  directory-only part reads a per-folder index that a usage update reuses
+  (same ids and parents in the same order), so another session's spend never
+  rebuilds an index over every mounted session.
+- Context fill stays neutral below its warning band, because green denotes
+  completion. A subagent cost split appears only when subagents exist, when it
+  explains spend beyond the displayed session.
+- Context fill uses the server-reported total for the latest round trip.
+  Breakdown counters accumulate across round trips in a multi-step turn, so
+  summing them overstates the current window.
+- Row values keep their width while labels truncate, so long names cannot hide
+  the reading. Authored names and titles use automatic direction, branches and
+  paths use left-to-right direction, and translated labels follow the interface.
+  Numeric values retain their own direction in RTL layouts.
+- Row actions sit above a stretched, explicitly named row button. Nested buttons
+  are invalid, and a control press must not also navigate the row. Disabled
+  controls use a wrapper to keep their tooltip reachable despite row pointer
+  filtering.
+- Dense rows indicate interactivity through text rather than hover fills, which
+  resemble selection at this density. Tooltips open above rows so they leave
+  subsequent rows and their actions visible.
+- A nonzero context meter has a visible dot-sized minimum fill and keeps vertical
+  room around its text. Its explanatory captions align with the meter and icon
+  edge, because label-column indentation makes them look detached from the bar.
+- Task ordering preserves the agent's order within each state rank and retains
+  completed tasks as a session record. Active work leads because it answers what
+  is happening now.
+- Confirmed absence of quota providers creates no ongoing refresh demand after
+  discovery. Credential changes invalidate that absence.
+- Whole-session token totals remain unavailable when counters are stripped from
+  a persisted snapshot or contain only zeros, until live usage arrives.
+- Telemetry unions overlapping tool intervals before subtracting tool time, so
+  parallel tools cannot subtract the same time twice. TTFT excludes creation
+  stamps copied onto parts, because they are not observed first-output times.
+  Trailing plumbing records do not move a turn's conversation boundary. Positive
+  waits below 50ms remain distinguishable from zero when formatting seconds.
+- Quota aliases identify the same billed account. `claude-agent` and
+  `claude-code` use the Claude subscription reported by `claude`; `kilocode` and
+  `kilo-code` use the Kilo Gateway account reported by `kilo`.
+- A compact usage summary prefers the provider's cap rows. When OpenRouter
+  reports a monthly total and no cap, the total is the summary, so monthly
+  spending cannot displace a lifetime or monthly cap. When the total is unknown
+  because one counter is unreadable, a readable counter is the summary under its
+  own label; the total is never replaced by a guess. Other providers keep the
+  generic shortest-window rule even when a window is named `monthly_total`.
+- Built-in section ids stay stable because saved order and visibility use them.
+  Hidden-state checks test membership of available sections because stale ids
+  from removed sections can inflate a count.
+- Subagent permission requests remain visible in the work-status section because
+  the parent transcript has no representation of those child blockers.
+- Presence reports clear on section unmount, so an absent section cannot keep the
+  card visible. Hidden retained cards are inert so keyboard focus cannot reach
+  invisible controls.
+- Overlay dismissal listeners run only while visible and ignore the header
+  toggle, which closes the overlay itself. Otherwise a press can be swallowed or
+  close and immediately reopen it.
+- The card clips its internal scroll shadows to its rounded edge and hides the
+  scrollbar, which would consume trailing-value space. Horizontal margins leave
+  room for its shadow, and the overlay stays outside flex flow so it cannot push
+  the transcript.
+
+## Decisions
+
+### Why the monthly total is found by its window key and not by row order
+
+The Usage page shows the monthly total and its category rows beside a cap, so a
+compact summary has extra spend rows to ignore. The selector finds the total by
+its `monthly_total` window key and treats a row with a share or a value label as
+a cap, so a monthly or lifetime cap wins even when the total has the same
+duration. Following the provider's insertion order would let a category row
+become the summary.
+
+### Why guest meters jump and not glide
+
+Guest meters apply each sample immediately and slide a full-width rounded fill
+inside a clipped track. Animating every polled sample keeps the GPU drawing
+between reads, while the clipped fill preserves its rounded end without a glide.
+
+### Why charts keep chronological direction and not interface direction
+
+Guest charts run from older samples on the left to newer samples on the right in
+every locale. Their own hover labels retain the chart's time and value context,
+so a row tooltip attaches to the label when a chart occupies the middle.
+
+### Why unknown guest icons stay absent and not use a substitute
+
+An unknown icon has no reliable visual meaning in the host. The row keeps its
+label without introducing a replacement glyph.
+
+### Why glass uses an inner layer and not the shadowed card
+
+The overlay separates its glass layer from the card's shadow because combining
+them makes Chromium extend the backdrop-filter layer by the shadow blur and paint
+a grey band past the edge. The glass and edge fade independently while the outer
+overlay keeps full opacity.
+
 ## Structure
 
 Every readout is a **labelled row**: icon, name, trailing value. A number
@@ -65,19 +214,14 @@ The overlay form stays inside the chat column in `ChatContainer`.
 
 ### Why the header carries context, Open In and the project action
 
-The card yields whenever a rail panel needs its room, so anything that lives
-only in the card disappears while the user reads a diff or a file. The context
-fill, the Open In app and the project action are what people check or press
-throughout a session, so the header carries them in every layout
-(`HeaderContextUsage`, `HeaderProjectControls`). Open In and the project
-action live only there: in the card the app icon had no reading of its own,
-and the action row added only the action's name, which the header button's
-tooltip shows. The context row stays in the card as well, because it carries
-what the header has no room for: the cache-warming switch, the cost at rest
-with its subagent split, and the note after a compaction. Hiding the header's
-context while the card shows the same figure was rejected: the reading then
-jumps between two places as panels open and close, and the user has to look
-for it each time.
+The card yields whenever a rail panel needs its room. The header shows context
+fill and any positive total cost unless the inline card shows its Session
+section; the overlay form leaves the header's readout in place.
+The header tooltip splits the cost between the session and its subagents.
+When the Session section is visible in the card, its context row shows the
+fill and any positive total cost, along with its cache-warming switch
+and the note after compaction. Open In and the project action stay in the
+header, which already shows their names in the buttons' tooltips.
 
 ### Why the card docks beside the panel instead of floating over the chat
 
@@ -145,6 +289,17 @@ closed, so the panel reappeared only once that number crossed the threshold:
 the chat widened and then narrowed again. The chat area does not move when the
 context panel opens. `useWorkStatusVisibility.test.ts` pins both properties.
 
+### Why the area is taken at the width the sidebar leaves it
+
+The session sidebar does move the chat area, over its own animation. The
+decision uses the measured width plus what the sidebar still has to travel
+(`sidebarPendingWidth`), re-decided in the commit that toggles the sidebar, so
+the answer is the settled one from the first frame. The alternative, the width
+as measured, flipped the answer mid-animation: collapsing an expanded context
+panel unfolds the sidebar, the card took its column beside the panel while the
+area was still wide, and gave it back when the area crossed the threshold, so
+the slot animated twice.
+
 The context-panel check mirrors `ContextPanel`'s own derivation: `isOpen` alone
 is not enough, because a panel with no resolvable active tab renders nothing
 and therefore displaces nothing.
@@ -168,7 +323,8 @@ replaced the drawer's MCP tab: the MCP section carries the same switches.
   Context row and the project's app and run controls are absent, since they
   need a desktop host. A row that opens something outside the drawer (a
   subagent's session, a pinned message, the board) closes the drawer through
-  `LeaveWorkStatusContext`; the desktop card provides none.
+  `LeaveWorkStatusContext`; the desktop card provides none. A Context sources
+  link an extension opens in its workspace tab stays in the drawer, on that tab.
 - **The phone's look, from the same primitives.** Under `WorkStatusTouchContext`
   (`touchContext.ts`) the primitives draw what the phone's Usage popover draws:
   a quiet heading over one toned card per section, rows at least 44px with a
@@ -218,10 +374,12 @@ which requests only providers enabled for this panel.
 | Branch, ahead/behind, attention | `useGitStore` directory state | warmed via `runBackgroundNetworkTask(ensureStatus)` and refreshed from Git mutation hints |
 | Changed files | `useGitStore` status `files` + `diffStats` | working tree, not session-authored edits |
 | PR + checks | `useFreshestSourceControlVisualSummaryForBranch` | **read-only**; follows the freshest bound-identity entry for the branch |
-| Subagents | child sessions from `useAllLiveSessions` (`parentID`) + `useAllSessionStatuses`; per-row cost from `computeRollup`'s `perChildCost` (each child's own subtree total, so nested subagent-of-subagent cost rolls up under its immediate parent row) | |
+| Subagents | child sessions from `useAllLiveSessions` (`parentID`) + `useAllSessionStatuses`; per-row cost from `computeRollup`'s `perChildCost` (each child's own subtree total, so nested subagent-of-subagent cost rolls up under its immediate parent row); all of it in `useSubagentRows`, shared with the Subagents panel | |
+| Subagent activity and context | the child's own messages and parts in the directory store (`subagentActivity.ts`, `SubagentLive.tsx`), one leaf subscription per row | see *What a subagent is doing* below |
+| Subagent report | the newest subagent report (`<background-result kind="subagent">`) in the parent: a report message for a background run, the call's own result for a foreground one (`useSubagentReports`) | recomputed when the parent's message list changes (per message, never per streamed part), with each message's and each part array's reports cached; nothing is read while the session has no subagents |
 | Subagent blockers | directory `permission` / `question` maps | one subscription covers every child |
 | Workflows | `useSessionWorkflowRuns` (`lib/workflows/store.ts`): the session's runs read once from the server, then kept current by `openchamber:workflow-run` events | only while workflows are shown: not in VS Code, and only with the workflow tool on (`selectWorkflowsShown`) |
-| Usage | `components/usage/usageGroups.ts` over `useQuotaStore` | grouping shared with the mobile popover; presentation is not: a provider line in the text colour with its logo muted (`ProviderLogo tint`), groups set apart by 8px, limit rows under the name at the label x with a short reset time (`formatQuotaResetShort`) and compacted counts (`compactQuotaValueLabel`), full figures in the row tooltip; values muted unless a limit is in its warning or critical band (`usageValueTone`) |
+| Usage | `components/usage/usageGroups.ts` over `useQuotaStore` | grouping shared with the mobile popover; presentation is not: a provider line in the text colour with its logo muted (`ProviderLogo tint`), groups set apart by 8px, limit rows under the name at the label x with a short reset time (`formatQuotaResetShort`) and compacted counts (`compactQuotaValueLabel`), full figures in the row tooltip; the collapsed headline compacts the same way and truncates its label before its value; values muted unless a limit is in its warning or critical band (`usageValueTone`) |
 | Linked plans | `useProjectContextStore` plans of the session's project whose `session.sessionId` is this session | refreshed through `observeProjectContext` |
 | Linked threads | `lib/linkedIssues.ts` over session metadata; state from tracked items | written by the flows that attach an issue or PR, and removable from the row; a linked PR that is also the checked-out branch's PR shows the branch summary, as its sidebar row does |
 | Turn stats | `telemetry.ts` over `useSessionMessageRecords` | computed while authoritatively idle, including when collapsed; active mounts read warm records once for the previous turn; either rate above 5,000 tok/s is reported as unknown (see the two-rate description below) |
@@ -229,7 +387,7 @@ which requests only providers enabled for this panel.
 | Goal | `useSessionGoal` | respects the Settings toggle |
 | MCP | `useMcpStore` | the switch reuses `useMcpStore.setEnabled`; a failed toggle shows its error in a toast and leaves the switch usable |
 | Pinned messages | `getContextObligatoryMessages` + `state.part`, else one `getSessionMessage` read | see below |
-| Tasks | `useSessionTodosStore`: the server's list for the session (`packages/web/server/lib/session-todos`), read once by `useLoadSessionTodos` in the section list, then kept current by `openchamber:session-todos` events | listed only once the server says OpenCode's experimental `todowrite` tool is on in the session's directory; while it is off nothing is read or shown. VS Code has no such route, so the loader never reads there and Tasks stays unlisted |
+| Tasks | `useSessionTodosStore`: the server's list for the session (`packages/web/server/lib/session-todos`), read once by `useLoadSessionTodos` in `WorkStatusPanel` and in the mobile Status pane (outside the section list, which the pane unmounts while an `off` Tasks leaves every section hidden) while the panel is visible and Tasks is enabled in its section layout, or while the Panel sections dialog is open (so a hidden Tasks section can still be discovered and turned back on), then kept current by `openchamber:session-todos` events | listed only once the server says OpenCode's experimental `todowrite` tool is on in the session's directory; while it is off nothing is read or shown. VS Code has no such route, so the loader never reads there and Tasks stays unlisted |
 
 ### Subagent rows
 
@@ -264,9 +422,72 @@ removing cached sessions. Only the completed list establishes authoritative
 coverage and removes absent records; newer live updates and deletions win over
 both partial pages and the final snapshot.
 
-Hovering or focusing a row shows its session model's catalog display name,
-falling back to the formatted model ID. Missing model metadata produces no
-tooltip. Model-only session updates invalidate the live-session comparison.
+Each row has a second line. A working subagent's is its agent and model, led
+by a retry or by how long it has been silent when either holds (the current
+tool call changes every few seconds, too fast to read in a row, so only the
+Subagents panel shows it); a finished one's is how long it ran, then its agent and
+model; any other row shows the agent and model. The figure that changes
+leads in both, so long agent and model names truncate before it does. The report never takes that
+line: who ran the work is what the row is scanned for, and the report's
+first line sits in the tooltip, the whole report in the panel. The value column
+adds the context fill while the subagent works or waits on the user, muted
+until the header's warning band. The tooltip holds the agent, the model and
+the report line whole. Tokens in the value column are what the subagent spent on its own work:
+input, output, reasoning and cache writes, from its session record. Cache
+reads are left out, as the Workflows panel leaves them out: each step
+re-reads the whole cached prompt, so a 25-step run read 2.2M from cache
+while its own work was 118K. The heading's button opens the Subagents panel
+(`components/chat/subagents`) where a context panel exists; on the phone and
+in VS Code it is absent.
+
+### What a subagent is doing
+
+OpenCode streams a child session's steps and parts into its directory's
+store, whether or not anyone opened the child's chat. That is the parent's
+store until the child moves to another worktree, so the row reads the
+child's own directory, never the panel's. It skips plumbing messages (a
+report from a nested subagent, a system notice) to find the step in progress
+(`getLastConversationMessage`), so a report landing during a long command
+does not turn the command into silence. The row reads
+(`readSubagentActivity`): a running or pending tool call with
+its argument and, after 10 seconds, its own time; reasoning or text still
+streaming; a retry with its countdown; or, when nothing streams and no tool
+runs, a wait since the last progress, shown as the last tool call until it
+passes 90 seconds (`SUBAGENT_SILENCE_MS`) and then as silence in yellow. A
+long command is a running tool, so it never reads as silence. A child that
+started before the window shows only what arrived since: enough for "what
+now", never a step count.
+
+Each row subscribes on its own, with a selector that returns the activity as
+a string. Text streaming into a part changes nothing the row shows, so it
+re-renders nothing; the one-second clock ticks only the line itself.
+
+#### Why reports follow the parent's message list and not the store
+
+A store selector runs on every flush of the directory, streamed parts of any
+session included. Collecting reports there walked the whole parent history
+per flush, so the hook subscribes to the parent's message list instead, whose
+identity changes once per message: a background report is a message, and a
+foreground call's step completes as a message update after its result. An
+earlier version subscribed to a string naming every report source and kept
+it only as a `useMemo` dependency (`void fingerprint`); the React Compiler
+dropped that unused read and the reports never refreshed.
+
+#### Why the activity selector remembers its inputs
+
+The row's selector also runs on every flush. It returns the last answer while
+the child's message list, the parts of its newest step and its status are the
+same objects, and a tool call's label is cached per part object, so a large
+patch or script is described once, not once per flush. In the section the
+selector keeps only what can raise an alert (`subagentAlertInputs`: a retry,
+or a wait with its start), so a new tool call re-renders nothing and the
+one-second clock runs only while a row waits or retries.
+
+#### Why the activity leads the second line
+
+The agent and model came first in the design, and a real model name ("general
+· DeepSeek V4.1 Flash 1017") left no room for the call, which is the part
+that changes. So the activity leads and the identity truncates first.
 
 ### Turn stats
 
@@ -309,6 +530,13 @@ Waiting for each model response remains included. Invalid or missing inputs
 omit the dependent metric rather than becoming zero; reported zeros remain
 valid. TTFT averages the earliest text/reasoning start delay from every step,
 only when all steps have a valid sample.
+
+"Average first output" is a separate row from OpenCode's `time.firstToken`
+on each step: when the provider streamed its first output of any kind, a tool
+call included. It is hidden when any step of the turn lacks the field (steps
+written before OpenCode 2.3.0). It does not replace TTFT: a step that opens
+with a tool call would change what TTFT means, so the number would no longer
+be the time to the first visible text.
 
 Either rate above 5,000 tok/s is reported as unknown. No provider streams that
 fast, so such a value means the measured window is broken: a tool that runs
@@ -589,7 +817,9 @@ under Anchored popovers.
 
 ### Sections the app draws
 
-An extension that declares `statusSection.source` gets no frame. `WorkStatusGuestView` reads its service (`lib/guests/status-view.ts`) and draws the answer with the panel's own row vocabulary: the same 28px rows, muted text, tone colours from the theme, pills for chips and badges, the shared `Button`, `Switch` and dropdown. The body is mounted under the same rule as a frame (shown, expanded), so reading starts and stops with it, and is keyed by guest and directory, so a project change starts from an empty view rather than showing the last project's numbers. Reads pause while the document is hidden. Header controls in the answer go through the same `GuestStatusControlBinding` a frame's `setStatusControls` uses, so `StatusHeaderControls` draws both.
+An extension that declares `statusSection.source` gets no frame. `WorkStatusGuestView` reads its service (`lib/guests/status-view.ts`) and draws the answer with the panel's own row vocabulary: the same 28px rows (a row of wrapped chips grows instead of spilling onto its neighbours), muted text, tone colours from the theme, pills for chips and badges, the shared `Button`, `Switch` and dropdown. The body is mounted under the same rule as a frame (shown, expanded), so reading starts and stops with it. Reads pause while the document is hidden. Header controls in the answer go through the same `GuestStatusControlBinding` a frame's `setStatusControls` uses, so `StatusHeaderControls` draws both.
+
+The source receives the directory and session shown by Work Status. Drafts have no session ID, even if the source path names one. The host keys the whole source section by extension, directory, and session, so switching between two sessions in the same directory clears the old rows and header controls at once, even while a read or action for the old session is still pending. Closing the panel keeps the section in the closing content until the fade ends, like every other section, and the panel unmounts it with the rest. The old poller drops late reads. An action that finishes after its body unmounts cannot refresh a replacement section, and a failed action still reports the failure to the user who clicked it.
 
 A failed read keeps the last view on screen, faded, under an error note; before the first answer the body says it is reading. An action holds its control, in a row or in the header, while the request runs, shows a chosen value at once, and keeps it until a read that started after the service's answer is on screen (`StatusViewPoller.refresh` resolves then), so a read already under way cannot flip it back. A refused action drops the choice and shows the service's message, or a generic one, in a toast. A row's tooltip covers the whole row, except on a row with a chart, whose own hover label owns the middle; there the tooltip sits on the label.
 
@@ -670,9 +900,9 @@ The Subagents section opens itself when subagents appear where there were none,
 on that edge only: re-expanding on every count change would fight a user who
 just collapsed it.
 
-Its expanded list is capped at eight rows and scrolls independently, so a
-session with many subagents does not crowd every section below it out of the
-panel.
+Its expanded list is capped at eight two-line rows and scrolls independently,
+so a session with many subagents does not crowd every section below it out of
+the panel.
 
 ## Collapsed Usage headline
 
@@ -686,13 +916,21 @@ Selection rules live in `usageHeadline.ts` and are pinned by
 - provider ids are matched directly, with a small alias table for the ones that
   diverge from OpenCode's (`openai`/`chatgpt` → `codex`, `anthropic` → `claude`,
   `gemini` → `google`);
+- an extension's group is keyed `ext-<guestId>`, so a direct id can never be
+  one: when the direct match finds nothing, an extension whose
+  `contributes.quota.providers` is exactly the composer's provider id (no alias)
+  is taken instead. That list is a credential grant and a reply does not say
+  whose windows it reports, so an extension declaring several credentials stays
+  in the expanded list only. A declaring extension with no row that has a value
+  to show (a failed first read, a reset time without an amount) is skipped for the next one; a direct id match wins when both could
+  claim the provider, so a built-in keeps the headline it always had;
 - model-scoped rows are skipped while any provider-level row exists — a
   per-model quota is not the provider's;
 - rows without a window duration (credit balances, tool counters) are a last
   resort, never preferred over a real window;
-- **no match means no headline.** The section falls back to the display-mode
-  label, because showing an unmatched provider's quota would read as the active
-  one.
+- **no match in either place means no headline.** The section falls back to the
+  display-mode label, because showing an unmatched provider's quota would read
+  as the active one.
 
 ## Provider status line
 
@@ -703,6 +941,20 @@ fix ran past the panel edge and pushed the provider name out. The status keeps
 its full width while it fits, the name truncates first, and a status longer
 than the row less a stub of the name truncates too, with the full text in the
 row's tooltip.
+
+Providers with limit rows have a disclosure on their name row. They start open
+and fold independently of the Usage section. The active headline and refresh
+still use all the same quota data when providers are folded. A status-only row
+has no disclosure; if limits return, the provider's previous choice applies.
+The account name truncates first in a narrow panel, and its full text is the
+row's tooltip: the label sits under the row's click target, so a `title` on the
+name itself would never show.
+
+### Why folded provider rows stay mounted
+
+The provider body uses `hidden` to leave the layout, tab order and accessibility
+tree. Unmounting it on a provider fold would reset the pending state of a gift
+reset already underway, making a second press possible on reopening.
 
 ## Actions
 
@@ -715,6 +967,7 @@ Rows that name something the app can already show are buttons:
 | Branch | git surface (`openContextSurface(dir, 'git')`) |
 | Pull request, Checks | The Tracker's branch tab (`openContextPanelTab(dir, { mode: 'pr' })`) |
 | Subagent | that child session's chat tab, read-only |
+| Subagents heading button | the Subagents panel (`openSubagentsPanel`) |
 | Goal (row) | the composer's own `SessionGoalDialog` |
 | Goal (pause/resume) | `setSessionGoalStatus(sessionId, directory, status)` |
 | MCP switch | turns the server on or off in its config file (`useMcpStore.setEnabled`); switching on a `needs_auth` server signs in instead |
@@ -822,7 +1075,33 @@ a tab.
 ## Context sources
 
 The plan the session works on and linked issues and change requests first,
-then pinned knowledge, memory, skills and MCP counts.
+then pinned knowledge, the skills the session loaded, memory, skills and MCP
+counts.
+
+### Skills the session loaded
+
+One row per skill, in the order it first loaded, read from the session's
+loaded history (`loadedSkills.ts`): completed `skill` tool calls, skills
+attached to a prompt (`$name`, the user message's `skills`), and skill
+activations (`role: "skill"`). A pending, running or failed call loaded
+nothing. A later load of the same skill keeps the first one's place and adds
+the folder an attached skill lacks. History the session has not paged in is not read, so a skill loaded
+only there has no row. The Skills count below stays the number of skills the
+session could load.
+
+A row opens the skill's `SKILL.md` the way the transcript's Load Skill row
+does: an editor tab in VS Code, the Files pane on the phone, the context panel
+elsewhere. The file comes from the skills of the session's own directory, so
+a worktree session opens its own copy. A built-in skill has no file, so it
+opens in Settings > Skills on that skill, which shows OpenCode's text
+read-only; in VS Code the Settings tab gets the skill in its navigation
+request.
+
+### Why the skills come from history and not from a server list
+
+Every source is already in the loaded transcript, live through the same
+events. A server read of the full history would add a route and a request per
+session for skills the transcript already shows.
 
 ### The plan the session works on
 
@@ -972,10 +1251,11 @@ Git context surface being opened first.
 
 ## Persisted panel state
 
-Expanded sections (`workStatusExpandedSections`, keyed by a stable section id)
-and the scroll offset (`workStatusScrollTop`) live in the persisted
-`useUIStore`. Component state would not do: the content unmounts every time the
-context panel opens, which would silently discard the user's arrangement.
+Expanded sections and the scroll offset (`workStatusScrollTop`) live in the
+device-local persisted `useUIStore`. `workStatusExpandedSections` keeps section
+choices by stable id and provider choices as `usage:provider:<providerId>`,
+separate from the top-level `usage` choice. The content can unmount when the
+context panel opens, so component state would lose the user's arrangement.
 
 The scroll offset is restored in the scroller's callback ref, at the moment it
 attaches, and read through `useUIStore.getState()` rather than a subscription —

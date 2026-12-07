@@ -1,6 +1,4 @@
 import React, { useEffect } from 'react';
-import { FlowIcon } from '@/components/flow/FlowIcon';
-import { selectWorkflowsShown } from '@/lib/workflows/availability';
 import { formatShortcutForDisplay, getEffectiveShortcutCombo } from '@/lib/shortcuts';
 import { TooltipLabelWithShortcut } from '@/components/ui/action-toolbar';
 import { useGuestsStore } from '@/lib/guests/store';
@@ -36,6 +34,8 @@ import { useKeybinds } from '@/hooks/useKeybind';
 
 import { useDraftSpaceTarget } from '@/lib/spaces/useDraftSpaceTarget';
 import { panelContentDirectory } from '@/lib/spaces/space-creation-requests';
+import { spaceIdOfDirectory } from '@/lib/spaces/space-route';
+import { HeaderPlaceMark } from '@/components/session/spaces/HeaderPlaceMark';
 import { SessionSwitcherDropdown } from '@/components/session/SessionSwitcherDropdown';
 import { SessionTabsStrip, type SessionTabMenuArgs } from './SessionTabsStrip';
 import { SessionMenuItemHint } from '@/components/session/SessionMenuItemHint';
@@ -45,6 +45,7 @@ import { dropdownSessionMenuSlots } from '@/components/session/sidebar/sessions/
 import { useSessionMarkdownExport } from '@/components/session/sidebar/sessions/useSessionMarkdownExport';
 import { HeaderContextUsage } from './HeaderContextUsage';
 import { HeaderProjectControls } from './HeaderProjectControls';
+import { DESKTOP_HEADER_ICON_BUTTON_CLASS, DESKTOP_HEADER_QUIET_ICON_BUTTON_CLASS } from './headerIconButtonClass';
 import { canUseElectronDesktopIPC, getMiniChatRuntimeArgs, invokeDesktop, isDesktopShell, isVSCodeRuntime, startDesktopWindowDrag } from '@/lib/desktop';
 import { Icon } from "@/components/icon/Icon";
 import { getInlineStartSide, useI18n } from '@/lib/i18n';
@@ -59,11 +60,6 @@ import { titlebarControlsWidthReaderRef } from './titlebarControlsWidth';
 import { useLayoutAnimationMs } from '@/hooks/useLayoutAnimationMs';
 import { LAYOUT_ANIMATION_EASING } from '@/lib/layoutAnimation';
 import { findWorktreeHoldingDirectory } from '@/lib/worktrees/worktreePaths';
-
-// Like the icon rail: muted at rest, full strength on hover, while its menu is
-// open or while what it controls is on, and no hover fill.
-const DESKTOP_HEADER_ICON_BUTTON_CLASS = 'app-region-no-drag inline-flex h-6 w-6 items-center justify-center gap-2 rounded-md typography-ui-label font-medium text-muted-foreground hover:text-foreground data-[popup-open]:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 transition-colors';
-
 
 const normalize = (value: string): string => {
   if (!value) return '';
@@ -84,7 +80,6 @@ export const Header: React.FC = () => {
   streamPerfCount('ui.header.render');
   const { t, direction } = useI18n();
   const isSidebarOpen = useUIStore((state) => state.isSidebarOpen);
-  // The spacers move with the sidebar, so they follow its animation setting.
   const layoutAnimationMs = useLayoutAnimationMs();
   const sessionTabsEnabled = useUIStore((state) => state.sessionTabsEnabled);
 
@@ -159,7 +154,7 @@ export const Header: React.FC = () => {
       return injected;
     }
 
-    // Fallback: WebKit reports "Mac OS X 10_15_7" format where 10 is legacy prefix
+    // external: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/User-Agent Safari can report the legacy Mac OS X 10_15_7 platform version.
     if (typeof navigator === 'undefined') {
       return null;
     }
@@ -183,10 +178,6 @@ export const Header: React.FC = () => {
   }, []);
 
   const isVSCode = React.useMemo(() => isVSCodeRuntime(), []);
-  // While the work-status panel is on screen it already reports the project
-  // and the branch — three paces away in the same window. The meta row under
-  // the title yields to it rather than saying the same thing twice, and
-  // returns the moment the panel is switched off or squeezed out.
   const shortcutOverrides = useUIStore((state) => state.shortcutOverrides);
   const workStatusPanelVisible = useUIStore((state) => state.workStatusPanelVisible);
   const workStatusPanelEnabled = useUIStore((state) => state.workStatusPanelEnabled);
@@ -195,11 +186,6 @@ export const Header: React.FC = () => {
   const workStatusOverlayOpen = useUIStore((state) => state.workStatusOverlayOpen);
   const setWorkStatusOverlayOpen = useUIStore((state) => state.setWorkStatusOverlayOpen);
 
-  // Two meanings for one button. With room beside the chat it switches the
-  // panel on and off. Without room it cannot be shown inline at all, so it
-  // reads as off and opens the panel over the chat instead — the stored
-  // preference is left alone, so the panel comes back on its own once the
-  // window is wide enough again.
   const workStatusPanelShownInline = workStatusPanelEnabled && workStatusPanelFits;
   const workStatusToggleActive = workStatusPanelShownInline || workStatusOverlayOpen;
   const handleWorkStatusToggle = React.useCallback(() => {
@@ -292,7 +278,6 @@ export const Header: React.FC = () => {
     return state.worktreeMetadata.get(currentSessionId)?.branch?.trim() ?? null;
   });
 
-  // Authoritative session↔worktree attachment from session-worktree-store
   const worktreeAttachment = useSessionWorktreeStore((state) =>
     currentSessionId ? state.getAttachment(currentSessionId) : undefined
   );
@@ -336,8 +321,6 @@ export const Header: React.FC = () => {
   const selectedSessionDirectory = useSessionUIStore((state) => state.currentSessionDirectory);
   const homeDirectory = useAppDirectoryStore((state) => state.homeDirectory);
 
-  // A draft waiting for a new space shows the space's branch and actions once it runs, and none
-  // of this computer's while it is made.
   const draftSpace = useDraftSpaceTarget();
   const openDirectory = React.useMemo(() => {
     return worktreeDirectory || sessionDirectory || (panelContentDirectory(draftSpace, draftDirectory) ?? '');
@@ -366,10 +349,8 @@ export const Header: React.FC = () => {
     ? draftTarget === 'chat'
     : isChatDirectoryForHome(sessionDirectory || selectedSessionDirectory, homeDirectory);
 
-  // Whether the title carries a second line under it. Hoisted because the
-  // session menu's vertical alignment depends on the same answer.
   const showHeaderMetaRow = !isChatContext && !workStatusPanelVisible
-    && Boolean(activeProjectLabel || currentBranchLabel || (!isNewSessionDraftOpen && worktreeBadgeKind));
+    && Boolean(activeProjectLabel || currentBranchLabel || spaceIdOfDirectory(openDirectory) || (!isNewSessionDraftOpen && worktreeBadgeKind));
 
 
 
@@ -385,21 +366,15 @@ export const Header: React.FC = () => {
   const deleteSessions = useSessionUIStore((state) => state.deleteSessions);
   const [isRenamingHeaderSession, setIsRenamingHeaderSession] = React.useState(false);
   const [isHeaderSessionMenuOpen, setIsHeaderSessionMenuOpen] = React.useState(false);
-  /** Session id whose rename was requested from a tab menu; survives the
-      activation that a Rename on an inactive tab performs first. */
   const pendingHeaderRenameRef = React.useRef<string | null>(null);
   const [headerSessionTitleDraft, setHeaderSessionTitleDraft] = React.useState('');
   const [moveSessionTarget, setMoveSessionTarget] = React.useState<{ sessionId: string; directory: string } | null>(null);
   const sessionExport = useSessionMarkdownExport();
-  // Archive runs at once with Undo in its toast, as in the sidebar; only a
-  // delete asks first.
   const [pendingDeleteSessionId, setPendingDeleteSessionId] = React.useState<string | null>(null);
   const pendingDeleteSessionTitle = useGlobalSessionsStore((state) => (pendingDeleteSessionId
     ? state.entityById.get(pendingDeleteSessionId)?.title?.trim() || null
     : null)) ?? t('sessions.sidebar.session.untitled');
   const headerRenameFormRef = React.useRef<HTMLFormElement | null>(null);
-  // Set as the rename starts, before the field renders: a tab menu closing in
-  // the same pass must leave the focus to the field.
   const headerRenameOpenRef = React.useRef(false);
   headerRenameOpenRef.current = isRenamingHeaderSession;
 
@@ -414,9 +389,6 @@ export const Header: React.FC = () => {
   const beginHeaderSessionRenameRef = React.useRef(beginHeaderSessionRename);
   beginHeaderSessionRenameRef.current = beginHeaderSessionRename;
 
-  // The rename field opens with the whole title selected, so the first
-  // keystroke replaces it. Stable ref callback: an inline one would re-run on
-  // every render and re-select the text mid-edit.
   const focusHeaderRenameInput = React.useCallback((node: HTMLInputElement | null) => {
     if (!node) return;
     node.focus();
@@ -427,8 +399,6 @@ export const Header: React.FC = () => {
     setIsHeaderSessionMenuOpen(false);
     setPendingDeleteSessionId(null);
     if (currentSessionId && pendingHeaderRenameRef.current === currentSessionId) {
-      // Rename on an inactive tab activates it first; the switch itself is
-      // when the rename can begin (the menu may close before or after it).
       pendingHeaderRenameRef.current = null;
       beginHeaderSessionRenameRef.current();
       return;
@@ -481,9 +451,6 @@ export const Header: React.FC = () => {
     await runHeaderRetentionAction('delete', pendingDeleteSessionId);
   }, [pendingDeleteSessionId, runHeaderRetentionAction]);
 
-  // Full-page surfaces (Scheduled, Archive, Worktrees, Spaces, run overview) replace the
-  // chat area; while one is open the header shows the surface identity
-  // instead of the session switcher.
   const openGuestPageId = useUIStore((state) => state.openGuestPageId);
   const guestPage = useGuestsStore((state) => state.guests.find((guest) => guest.id === openGuestPageId));
   const isScheduledSurfaceOpen = useUIStore((state) => state.isScheduledTasksDialogOpen);
@@ -491,8 +458,6 @@ export const Header: React.FC = () => {
   const isIntegrationsCatalogSurfaceOpen = useUIStore((state) => state.isIntegrationsCatalogOpen);
   const isUsageStatsSurfaceOpen = useUIStore((state) => state.isUsageStatsPageOpen);
   const isSourceBoardSurfaceOpen = useUIStore((state) => state.isSourceBoardOpen);
-  const isFlowBoardSurfaceOpen = useUIStore((state) => state.isFlowBoardOpen);
-  const showFlowBoard = useUIStore(selectWorkflowsShown);
   const isOverviewSurfaceOpen = useUIStore((state) => state.isOverviewOpen);
   const worktreesSurfaceProjectId = useUIStore((state) => state.worktreesPageProjectId);
   const spacesSurfaceProjectId = useUIStore((state) => (state.isolatedSpacesEnabled ? state.spacesPageProjectId : null));
@@ -505,7 +470,6 @@ export const Header: React.FC = () => {
     return project?.label?.trim() || project?.path?.split('/').pop() || null;
   });
   const activeSurfaceHeader = React.useMemo<{ title: string; subtitle: string | null } | null>(() => {
-    if (isFlowBoardSurfaceOpen) return { title: t('flow.title'), subtitle: null };
     if (guestPage) return { title: guestPage.pageTitle ?? guestPage.name, subtitle: null };
     if (isScheduledSurfaceOpen) {
       return { title: t('sessions.scheduledTasks.dialog.title'), subtitle: null };
@@ -538,11 +502,9 @@ export const Header: React.FC = () => {
       return { title: overviewRunTitle ?? t('multirun.overview.headerTitle'), subtitle: t('multirun.overview.headerTitle') };
     }
     return null;
-  }, [guestPage, isArchiveSurfaceOpen, isFlowBoardSurfaceOpen, isIntegrationsCatalogSurfaceOpen, overviewRunTitle, runOverviewKey, isScheduledSurfaceOpen, isSourceBoardSurfaceOpen, isOverviewSurfaceOpen, isUsageStatsSurfaceOpen, spacesSurfaceProjectId, surfaceProjectLabel, t, worktreesSurfaceProjectId]);
+  }, [guestPage, isArchiveSurfaceOpen, isIntegrationsCatalogSurfaceOpen, overviewRunTitle, runOverviewKey, isScheduledSurfaceOpen, isSourceBoardSurfaceOpen, isOverviewSurfaceOpen, isUsageStatsSurfaceOpen, spacesSurfaceProjectId, surfaceProjectLabel, t, worktreesSurfaceProjectId]);
 
 
-  // The header's Mini Chat button opens whatever is on screen: the new-session
-  // draft as a new Mini Chat, or the current session.
   const handleOpenDraftMiniChat = React.useCallback(() => {
     void invokeDesktop('desktop_open_draft_mini_chat_window', {
       directory: isChatContext ? '' : draftDirectory,
@@ -574,16 +536,9 @@ export const Header: React.FC = () => {
 
 
 
-
   const desktopHeaderIconButtonClass = DESKTOP_HEADER_ICON_BUTTON_CLASS;
-  // Clearance for the OS window controls (macOS traffic lights /
-  // window-controls-overlay) on each physical edge of the window. Those
-  // controls never mirror, while the layout does: in a right-to-left locale the
-  // sidebar sits on the right, so the left clearance moves to the header's end.
   const titlebarLeftInset = React.useMemo(() => {
     if (isDesktopApp && isMacPlatform && !isDesktopWindowFullscreen) {
-      // Native traffic lights have a fixed physical footprint. Keep this
-      // clearance in pixels so shrinking the interface cannot overlap them.
       return '88px';
     }
     if (isTabletStandalonePwa) {
@@ -594,21 +549,12 @@ export const Header: React.FC = () => {
     }
     return '0.75rem';
   }, [isDesktopApp, isDesktopWindowFullscreen, isMacPlatform, isTabletStandalonePwa, isVSCode, usesFramelessChrome]);
-  // 10px, as the header's pe-2.5: the last 24px button's centre sits 22px
-  // from the window edge, on the axis of the 44px icon rail below it. 12px
-  // here put it 2px off that axis.
   const titlebarRightInset = (!isDesktopApp || usesFramelessChrome) && !isVSCode
     ? 'calc(0.625rem + var(--oc-wco-right-inset, 0px))'
     : '0.625rem';
   const isRtl = direction === 'rtl';
-  // The edge the persistent TitlebarLeftControls overlay starts from. When the
-  // sidebar is open this space is owned by the sidebar's top strip, so the header
-  // drops back to its normal content padding there. Published as
-  // `--oc-titlebar-start-inset` so the overlay and the sidebar strip share it.
   const titlebarStartInset = isRtl ? titlebarRightInset : titlebarLeftInset;
   const titlebarEndInset = isRtl ? titlebarLeftInset : titlebarRightInset;
-  // Frameless in-window controls render on their physical side: in the overlay
-  // cluster when that side is where the line starts, at the header's end otherwise.
   const endEdgeOwnedByInWindowControls = usesFramelessChrome && windowControlsSide !== getInlineStartSide(direction);
 
   useEffect(() => {
@@ -616,15 +562,9 @@ export const Header: React.FC = () => {
       return;
     }
     document.documentElement.style.setProperty('--oc-titlebar-start-inset', titlebarStartInset);
-  }, [titlebarStartInset]);
+    document.documentElement.style.setProperty('--oc-titlebar-end-inset', titlebarEndInset);
+  }, [titlebarEndInset, titlebarStartInset]);
 
-  // Space reserved at the header's start for the persistent overlay when the
-  // sidebar is collapsed (the overlay sits over the header then). Split into two
-  // spacers so the strip stays a window drag area while the buttons stay
-  // clickable: a drag region for the window-controls inset (traffic lights) and
-  // a no-drag carve under the control cluster. Both animate so the session title
-  // slides in/out in lockstep with the sidebar. When the sidebar is open the
-  // overlay is over the sidebar, so the header only keeps normal content padding.
   const headerInsetSpacerWidth = isSidebarOpen ? '0.75rem' : 'var(--oc-titlebar-start-inset, 0.75rem)';
   const headerControlsSpacerWidth = isSidebarOpen
     ? '0px'
@@ -677,13 +617,6 @@ export const Header: React.FC = () => {
     return '';
   }, [isDesktopApp, isMacPlatform, macosMajorVersion]);
 
-  // Native window controls keep a fixed physical footprint, so their clearance
-  // must be expressed in pixels. The interface font-size setting scales the
-  // root rem unit, so a rem-based height floor collapses with it and lets
-  // sidebar content slide underneath the macOS traffic lights. Mirrors the
-  // pixel left inset above. macOS 26 centres its window
-  // controls in 44px and macOS <= 15 in 56px (`macTrafficLightPosition` in the
-  // Electron shell); `macosHeaderSizeClass` encodes the same heights.
   const titlebarMinHeight = React.useMemo(() => {
     if (isDesktopApp && isMacPlatform && !isDesktopWindowFullscreen) {
       return macosMajorVersion !== null && macosMajorVersion <= 15 ? '56px' : '44px';
@@ -692,17 +625,9 @@ export const Header: React.FC = () => {
   }, [isDesktopApp, isDesktopWindowFullscreen, isMacPlatform, macosMajorVersion]);
 
   const headerChromeStyle = React.useMemo<React.CSSProperties>(() => {
-    // Height is owned by the native chrome floor plus the browser's
-    // window-controls overlay. The rem term keeps the header growing with the
-    // interface scale on runtimes that have no native controls to clear.
-    // The macOS floor is a little lower so the 44px titlebar is not lifted
-    // back to 3rem; it still grows with the interface scale past that.
     const remFloor = isDesktopApp && isMacPlatform ? '2.75rem' : '3rem';
     const height = `max(${remFloor}, ${titlebarMinHeight}, var(--oc-wco-titlebar-height, 0px))`;
 
-    // VS Code and non-frameless desktop size their own header, and frameless
-    // Electron with controls at the header's end keeps the pe-0 class and no
-    // inline padding so the close button sits flush with the window corner.
     const sizesItsOwnHeader = (isDesktopApp && !usesFramelessChrome) || isVSCode;
 
     if (sizesItsOwnHeader && titlebarMinHeight === '0px') {
@@ -710,17 +635,12 @@ export const Header: React.FC = () => {
     }
 
     const style: React.CSSProperties = { minHeight: height, height };
-    // The start inset is handled by the no-drag spacer (see renderDesktop). The
-    // end inset clears the window-controls overlay, and in a right-to-left
-    // layout also the macOS traffic lights, which stay on the left.
     if (!endEdgeOwnedByInWindowControls && (!sizesItsOwnHeader || isRtl)) {
       style.paddingInlineEnd = titlebarEndInset;
     }
     return style;
   }, [endEdgeOwnedByInWindowControls, isDesktopApp, isMacPlatform, isRtl, isVSCode, titlebarEndInset, titlebarMinHeight, usesFramelessChrome]);
 
-  // Written on the root, where every element inherits it: written only when
-  // the height changed, since a new value restyles the whole document.
   const publishedHeaderHeightRef = React.useRef<number | null>(null);
   const publishHeaderHeight = React.useCallback((height: number | undefined) => {
     if (!height || height === publishedHeaderHeightRef.current) {
@@ -757,8 +677,6 @@ export const Header: React.FC = () => {
       });
     };
 
-    // The header's width follows every sidebar animation frame; its height
-    // comes from the observer entry, so those frames force no layout.
     const observer = new ResizeObserver((entries) => {
       const entry = entries[entries.length - 1];
       publishHeaderHeight(entry?.borderBoxSize?.[0]?.blockSize ?? entry?.target.getBoundingClientRect().height);
@@ -846,8 +764,6 @@ export const Header: React.FC = () => {
       onMouseDown={handleDragStart}
       className={cn(
         'app-region-drag relative flex h-12 select-none items-center',
-        // 10 px puts the last 24 px button's centre 22 px from the window edge,
-        // on the axis of the 44 px icon rail below it.
         endEdgeOwnedByInWindowControls ? 'pe-0' : 'pe-2.5',
         macosHeaderSizeClass
       )}
@@ -855,25 +771,17 @@ export const Header: React.FC = () => {
       role="tablist"
       aria-label={t('header.navigation.mainAria')}
     >
-      {/* Drag region for the window-controls inset before the overlay buttons;
-          stays a window drag area. */}
       <div
         aria-hidden
         className="shrink-0 self-stretch transition-[width] motion-reduce:transition-none"
         style={{ width: headerInsetSpacerWidth, transitionDuration: `${layoutAnimationMs}ms`, transitionTimingFunction: LAYOUT_ANIMATION_EASING }}
       />
-      {/* No-drag carve under the persistent TitlebarLeftControls overlay so its
-          buttons stay clickable. Width animates with the sidebar so the session
-          title slides in lockstep instead of snapping. */}
       <div
         ref={titlebarControlsWidthReaderRef}
         aria-hidden
         className="app-region-no-drag shrink-0 self-stretch transition-[width] motion-reduce:transition-none"
         style={{ width: headerControlsSpacerWidth, transitionDuration: `${layoutAnimationMs}ms`, transitionTimingFunction: LAYOUT_ANIMATION_EASING }}
       />
-      {/* Sidebar toggle + project actions live in the persistent
-          TitlebarLeftControls overlay; the spacers above reserve its footprint
-          while the sidebar is closed. */}
       <div className="flex min-w-0 flex-1 items-center">
         {activeSurfaceHeader ? (
           <>
@@ -892,11 +800,11 @@ export const Header: React.FC = () => {
             <TooltipContent side="bottom">{t('header.mainSurface.backToChat')}</TooltipContent>
           </Tooltip>
           <div className="me-3 flex min-w-0 flex-col items-start px-1 py-0.5 -my-0.5 text-start">
-            <span className="truncate typography-ui-label text-[0.875rem] font-normal leading-tight text-foreground max-w-full">
+            <span className="oc-truncate typography-ui-label text-[0.875rem] font-normal leading-tight text-foreground max-w-full">
               {activeSurfaceHeader.title}
             </span>
             {activeSurfaceHeader.subtitle ? (
-              <span className="truncate typography-micro text-[0.65625rem] font-normal leading-tight text-muted-foreground max-w-full">
+              <span className="oc-truncate typography-micro text-[0.65625rem] font-normal leading-tight text-muted-foreground max-w-full">
                 {activeSurfaceHeader.subtitle}
               </span>
             ) : null}
@@ -960,13 +868,11 @@ export const Header: React.FC = () => {
                   </button>
                 </form>
               ) : isNewSessionDraftOpen ? null : (
-                <span dir="auto" className="oc-ui-start-align truncate typography-ui-label text-[0.875rem] font-normal leading-tight text-foreground max-w-full">
+                <span dir="auto" className="oc-ui-start-align oc-truncate typography-ui-label text-[0.875rem] font-normal leading-tight text-foreground max-w-full">
                   {currentSessionTitle}
                 </span>
               )}
               {showHeaderMetaRow ? (
-                // A draft has no title of its own, so its project and branch
-                // are the title: title-sized, not a caption under nothing.
                 <span className={cn(
                   'flex min-w-0 max-w-full items-center gap-1.5 truncate font-normal leading-tight',
                   isNewSessionDraftOpen
@@ -974,12 +880,7 @@ export const Header: React.FC = () => {
                     : 'typography-micro text-[0.65625rem] text-muted-foreground',
                 )}>
                   {activeProjectLabel ? <span dir="auto" className="truncate">{activeProjectLabel}</span> : null}
-                  {currentBranchLabel ? (
-                    <span className="inline-flex min-w-0 items-center gap-0.5">
-                      <Icon name="git-branch" className={cn('flex-shrink-0 text-muted-foreground', isNewSessionDraftOpen ? 'h-3.5 w-3.5' : 'h-3 w-3')} />
-                      <span dir="ltr" className={cn('truncate', isNewSessionDraftOpen && 'text-muted-foreground')}>{currentBranchLabel}</span>
-                    </span>
-                  ) : null}
+                  <HeaderPlaceMark directory={openDirectory || null} branch={currentBranchLabel} draft={isNewSessionDraftOpen} />
                   {!isNewSessionDraftOpen && worktreeBadgeKind ? (
                     <span className={cn(
                       "inline-flex min-w-0 items-center gap-0.5",
@@ -994,8 +895,6 @@ export const Header: React.FC = () => {
             </div>
             <div className={cn(
               'flex h-[1.125rem] shrink-0 items-center justify-center',
-              // Top-aligned only when the title has a metadata line under it;
-              // alone, the title is centred and the button must follow.
               showHeaderMetaRow ? 'self-start' : 'self-center',
             )}>
               {currentSessionId && !isNewSessionDraftOpen && !isRenamingHeaderSession ? (
@@ -1032,8 +931,6 @@ export const Header: React.FC = () => {
           </div>
         ) : (
           <div className="flex h-full min-w-0 flex-1 items-center gap-0.5 text-start">
-            {/* No session switcher here: with the sidebar closed the tabs are
-                the switcher, and a history button beside them said it twice. */}
             <SessionTabsStrip
               renderMenu={renderSessionTabMenu}
               suppressActiveTabControls={isRenamingHeaderSession}
@@ -1084,7 +981,7 @@ export const Header: React.FC = () => {
                   </button>
                 </form>
               ) : (
-                <span dir="auto" className="block overflow-hidden whitespace-nowrap oc-ui-start-align text-[0.8125rem] font-medium leading-4 text-foreground max-w-full">
+                <span dir="auto" className="block oc-ui-start-align text-[0.8125rem] font-medium leading-4 text-foreground max-w-full">
                   {isNewSessionDraftOpen ? t('sessions.switcher.draftTitle') : currentSessionTitle}
                 </span>
               )}
@@ -1095,15 +992,11 @@ export const Header: React.FC = () => {
 
         {activeSurfaceHeader || isVSCode || !sessionTabsEnabled ? <div className="flex-1" /> : null}
 
-        {/* Spacing comes from the gap only, so whichever control ends up last
-            sits on the header's own right padding with no trailing margin. */}
         <div className="flex shrink-0 items-center gap-2">
-          {/* What people check or press all through a session sits here in
-              every layout: the side panels come and go, these stay put. */}
           {!isVSCode && !activeSurfaceHeader ? (
             <>
               <HeaderContextUsage buttonClassName={DESKTOP_HEADER_ICON_BUTTON_CLASS} />
-              <HeaderProjectControls buttonClassName={DESKTOP_HEADER_ICON_BUTTON_CLASS} />
+              <HeaderProjectControls buttonClassName={DESKTOP_HEADER_QUIET_ICON_BUTTON_CLASS} />
             </>
           ) : null}
           {showMiniChatHeaderAction ? (
@@ -1113,7 +1006,7 @@ export const Header: React.FC = () => {
                   type="button"
                   aria-label={isNewSessionDraftOpen ? t('header.actions.newMiniChatAria') : t('header.actions.openSessionMiniChatAria')}
                   onClick={handleOpenCurrentMiniChat}
-                  className={DESKTOP_HEADER_ICON_BUTTON_CLASS}
+                  className={DESKTOP_HEADER_QUIET_ICON_BUTTON_CLASS}
                 >
                   <Icon name="picture-in-picture-2" className="h-4 w-4" />
                 </button>
@@ -1133,15 +1026,10 @@ export const Header: React.FC = () => {
                   aria-label={t('header.workStatusPanel.toggleAria')}
                   onClick={handleWorkStatusToggle}
                   className={cn(
-                    DESKTOP_HEADER_ICON_BUTTON_CLASS,
-                    // On, it takes the flat selected fill of sidebar rows and
-                    // rail surfaces (oc-selected), so the card shows which
-                    // toggle opened it; raised stays for buttons and fields.
+                    DESKTOP_HEADER_QUIET_ICON_BUTTON_CLASS,
                     workStatusToggleActive && 'oc-selected text-interactive-selection-foreground hover:text-interactive-selection-foreground',
                   )}
                 >
-                  {/* A window with a card in its corner: the toggle opens a card,
-                      not a full-height sidebar (layout-right promised one). */}
                   <Icon name="panel-card" className="h-4 w-4" />
                 </button>
               </TooltipTrigger>
@@ -1157,24 +1045,18 @@ export const Header: React.FC = () => {
             </Tooltip>
           ) : null}
 
-          {!isVSCode && showFlowBoard && <Tooltip>
-            <TooltipTrigger asChild><button type="button" aria-label={t('flow.title')} aria-pressed={isFlowBoardSurfaceOpen} onClick={() => useUIStore.getState().setFlowBoardOpen(!isFlowBoardSurfaceOpen)} className={cn(DESKTOP_HEADER_ICON_BUTTON_CLASS, isFlowBoardSurfaceOpen && 'oc-selected')}><FlowIcon className="size-4" /></button></TooltipTrigger>
-            <TooltipContent side="bottom">{t('flow.title')}</TooltipContent>
-          </Tooltip>}
           <WindowsWindowControls visible={endEdgeOwnedByInWindowControls} position={windowControlsSide} />
         </div>
       </div>
     </div>
   );
 
-  // No divider under the header: it, the chat and the window read as one
-  // surface, and the context panel separates itself as a framed card.
-  const headerClassName = 'header-safe-area relative z-10 bg-background';
+  const headerClassName = 'header-safe-area relative z-10';
 
   return (
     <>
       <header
-        ref={headerRef}
+        ref={headerRef} data-theme-part="header"
         className={headerClassName}
         style={{ ['--padding-scale' as string]: '1' } as React.CSSProperties}
       >

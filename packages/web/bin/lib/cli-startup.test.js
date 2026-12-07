@@ -1,7 +1,10 @@
+import childProcess, { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -16,6 +19,7 @@ import {
   startWindowsTaskAfterExit,
 } from './cli-startup.js';
 import { INJECTED_ENV_KEY, assignInjectedEnv } from '../../server/lib/injected-env.js';
+import { fileURLToPath } from 'node:url';
 
 const join = (...parts) => path.join(...parts);
 
@@ -39,6 +43,17 @@ describe('stablePnpmEntrypoint', () => {
 });
 
 describe('buildSystemdUserService', () => {
+  it('uses the package CLI entry when the process has no script argument', () => {
+    const previousEntry = process.argv[1];
+    try {
+      process.argv[1] = '';
+      const unit = buildSystemdUserService({ port: 3002 });
+      expect(unit).toContain(`"${fileURLToPath(new URL('../cli.js', import.meta.url))}" "serve"`);
+    } finally {
+      process.argv[1] = previousEntry;
+    }
+  });
+
   it('treats the graceful SIGTERM exit as a clean stop', () => {
     const unit = buildSystemdUserService({ port: 3002 });
     expect(unit).toContain('Restart=always');
@@ -156,6 +171,11 @@ describe('findStartupServiceInstance', () => {
       expect(find([foreground, second], () => [9000, 33])).toBe(second);
     });
 
+    it('leaves an instance with no reported pid unmatched', () => {
+      const unreported = { pid: null, port: 3003 };
+      expect(find([unreported, second], () => [0, 33])).toBe(second);
+    });
+
     it('fails when the running task matches no instance', () => {
       expect(() => find([foreground], () => [9000])).toThrow(/Nothing was stopped or installed/);
     });
@@ -164,6 +184,22 @@ describe('findStartupServiceInstance', () => {
       expect(() => find([foreground], () => {
         throw new Error('Access is denied');
       })).toThrow(/Access is denied.*openchamber startup disable/);
+    });
+
+    it.each([
+      [{ message: 42 }, '42'],
+      [Object.create({ message: 'inherited failure' }), 'inherited failure'],
+      [false, 'undefined'],
+    ])('keeps the message of a non-Error task failure %j', (failure, message) => {
+      expect(() => find([foreground], () => {
+        throw failure;
+      })).toThrow(`Could not tell which running server belongs to the startup task: ${message}.`);
+    });
+
+    it.each([null, undefined])('keeps property-access failure for a thrown %s', (failure) => {
+      expect(() => find([foreground], () => {
+        throw failure;
+      })).toThrow(new TypeError(`Cannot read properties of ${failure} (reading 'message')`));
     });
 
     it('finds no instance when discovery is empty and the task is stopped', () => {
@@ -298,6 +334,72 @@ describe('startWindowsTaskAfterExit', () => {
   });
 });
 
+describe('startup.env snapshot', () => {
+  const linuxSession = {
+    DISPLAY: ':7',
+    WAYLAND_DISPLAY: 'wayland-0',
+    XDG_SESSION_PATH: '/org/freedesktop/login1/session/_41',
+    XDG_SEAT: 'seat0',
+    SSH_TTY: '/dev/pts/7',
+    INVOCATION_ID: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    JOURNAL_STREAM: '1:2',
+    MEMORY_PRESSURE_WATCH: '/sys/fs/cgroup/old/memory.pressure',
+    ALACRITTY_SOCKET: '/run/user/1000/Alacritty-wayland-0-123.sock',
+    KITTY_PID: '333',
+    KITTY_WINDOW_ID: '44',
+    KITTY_PUBLIC_KEY: 'demo-key',
+    KONSOLE_DBUS_SESSION: '/Sessions/1',
+    WINDOWID: '4194305',
+    WEZTERM_UNIX_SOCKET: '/run/user/1000/wezterm/gui.sock',
+    QT_IM_MODULE: 'fcitx',
+    QT_IM_MODULES: 'wayland;fcitx',
+    GTK_IM_MODULE: 'fcitx',
+    XMODIFIERS: '@im=fcitx',
+  };
+  const linuxConfig = {
+    OPENAI_API_KEY: 'test-provider-value',
+    OPENCODE_HOST: 'http://localhost:4095',
+    OPENCHAMBER_LAN_URL: 'http://localhost:3002',
+    SSH_AUTH_SOCK: '/run/user/1000/ssh-agent.sock',
+    LANG: 'C.UTF-8',
+    LC_CTYPE: 'C',
+    HTTP_PROXY: 'http://proxy.example:3128',
+    XDG_CONFIG_HOME: '/home/me/config',
+    XDG_RUNTIME_DIR: '/run/user/1000',
+    KITTY_CONFIG_DIRECTORY: '/home/me/config/kitty',
+    WEZTERM_CONFIG_FILE: '/home/me/config/wezterm.lua',
+  };
+
+  it.each([
+    { platform: 'linux', drop: linuxSession, keep: linuxConfig },
+    { platform: 'win32', drop: {}, keep: { DISPLAY: linuxSession.DISPLAY } },
+  ])('saves the service environment for $platform', ({ platform, drop, keep }) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-startup-'));
+    const dataDir = path.join(home, 'data');
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const inheritedEnv = process.env;
+    try {
+      Object.defineProperty(process, 'platform', { configurable: true, value: platform });
+      process.env = { PATH: home, OPENCHAMBER_DATA_DIR: dataDir, OPENCODE_BINARY: process.execPath, ...drop, ...keep };
+      vi.spyOn(os, 'homedir').mockReturnValue(home);
+      const manager = vi.spyOn(childProcess, 'spawnSync').mockReturnValue({ status: 0, stdout: '', stderr: '' });
+      syncBuiltinESMExports();
+      if (spawnSync !== manager) throw new Error('Could not stub the startup service manager');
+
+      enableStartupService({});
+      const snapshot = parseEnv(fs.readFileSync(path.join(dataDir, 'startup.env'), 'utf8'));
+      expect(Object.keys(drop).filter((key) => key in snapshot)).toEqual([]);
+      expect(snapshot).toMatchObject(keep);
+    } finally {
+      process.env = inheritedEnv;
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+      Object.defineProperty(process, 'platform', originalPlatform);
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('macOS startup service', () => {
   it('leaves the enabling shell\'s PATH out of the service environment', () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-startup-'));
@@ -379,6 +481,7 @@ describe('macOS startup service', () => {
       OPENCODE_SERVER_PASSWORD: 'managed-password',
     };
     const theirs = {
+      DISPLAY: ':7',
       OPENCODE_HOST: 'http://opencode.lan:4096',
       MY_PROVIDER_TOKEN: 'token',
       OPENCHAMBER_DATA_DIR: path.join(home, '.config', 'openchamber'),

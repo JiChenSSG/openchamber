@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createHash } from 'crypto';
 import os from 'os';
 import path from 'path';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'fs/promises';
 
 import { createProjectConfigRuntime } from './project-config.js';
 import { createProjectIdFromPath, projectPathFromId } from './project-id.js';
@@ -32,15 +32,17 @@ const emptyPersonal = {
   draftStarters: [],
   hiddenSharedActionIds: [],
   sharedTrust: null,
+  notesTodosInRepository: false,
 };
 
-const createRuntime = async () => {
+const createRuntime = async (deps = {}) => {
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'oc-project-setup-'));
   const runtime = createProjectConfigRuntime({
     fsPromises: await import('fs/promises'),
     path,
     projectsDirPath: path.join(tempRoot, 'projects'),
     createTaskID: () => 'task-fixed-id',
+    ...deps,
   });
   return {
     runtime,
@@ -119,6 +121,7 @@ describe('project setup sanitizers', () => {
       draftStarters: [{ type: 'skill', name: 's' }],
       hiddenSharedActionIds: ['dev', '', 'dev', 7],
       sharedTrust: { hash: 'sha256:abc', trustedAt: 5 },
+      notesTodosInRepository: true,
       scheduledTasks: [{ id: 't' }],
     })).toEqual({
       setupWorktree: ['bun install'],
@@ -131,6 +134,7 @@ describe('project setup sanitizers', () => {
       draftStarters: [{ type: 'skill', name: 's' }],
       hiddenSharedActionIds: ['dev'],
       sharedTrust: { hash: 'sha256:abc', trustedAt: 5 },
+      notesTodosInRepository: true,
     });
     expect(projectSetupViewOf(null)).toEqual(emptyPersonal);
   });
@@ -162,6 +166,10 @@ describe('project setup sanitizers', () => {
     expect(() => projectSetupPatchToStored({ setupWorktreeMode: 'merge' })).toThrow('setupWorktreeMode must be');
     expect(() => projectSetupPatchToStored({ sharedTrustHash: '' })).toThrow('sharedTrustHash must be');
     expect(projectSetupPatchToStored({ sharedTrustHash: null })).toEqual({ sharedTrust: undefined });
+    expect(projectSetupPatchToStored({ notesTodosInRepository: true })).toEqual({ notesTodosInRepository: true });
+    // Off removes the key: the personal file holds only what the user turned on.
+    expect(projectSetupPatchToStored({ notesTodosInRepository: false })).toEqual({ notesTodosInRepository: undefined });
+    expect(() => projectSetupPatchToStored({ notesTodosInRepository: 'yes' })).toThrow('notesTodosInRepository must be');
     expect(projectSetupPatchToStored({ sharedTrustHash: 'sha256:x' }).sharedTrust).toMatchObject({ hash: 'sha256:x' });
     expect(() => projectSetupPatchToStored([])).toThrow('patch must be');
   });
@@ -435,6 +443,43 @@ describe('project setup runtime', () => {
     }
   });
 
+  it('turns repository notes and todos on per project through the switch, which commits the option', async () => {
+    const switched = [];
+    const { runtime, tempRoot, cleanup } = await createRuntime({
+      switchNotesTodosStorage: async (id, { enabled, file, commit }) => {
+        switched.push({ id, enabled, file });
+        await commit();
+      },
+    });
+    try {
+      const projectID = createProjectIdFromPath(path.join(tempRoot, 'repo'));
+      const file = path.join(tempRoot, 'repo', '.openchamber', 'notes-todos.json');
+      expect(await runtime.resolveNotesTodosFile(projectID)).toBeNull();
+      await runtime.updateProjectSetup(projectID, { notesTodosInRepository: true });
+      expect((await runtime.readProjectSetup(projectID)).personal.notesTodosInRepository).toBe(true);
+      expect(await runtime.resolveNotesTodosFile(projectID)).toBe(file);
+      await runtime.updateProjectSetup(projectID, { notesTodosInRepository: true });
+      await runtime.updateProjectSetup(projectID, { notesTodosInRepository: false });
+      expect(await runtime.resolveNotesTodosFile(projectID)).toBeNull();
+      expect(switched).toEqual([{ id: projectID, enabled: true, file }, { id: projectID, enabled: false, file }]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('keeps the option when the switch fails', async () => {
+    const { runtime, tempRoot, cleanup } = await createRuntime({
+      switchNotesTodosStorage: async () => { throw new Error('move failed'); },
+    });
+    try {
+      const projectID = createProjectIdFromPath(path.join(tempRoot, 'repo'));
+      await expect(runtime.updateProjectSetup(projectID, { notesTodosInRepository: true })).rejects.toThrow('move failed');
+      expect((await runtime.readProjectSetup(projectID)).personal.notesTodosInRepository).toBe(false);
+    } finally {
+      await cleanup();
+    }
+  });
+
   it('leaves the file alone when the patch is invalid', async () => {
     const { runtime, tempRoot, cleanup } = await createRuntime();
     try {
@@ -574,6 +619,69 @@ describe('project setup runtime', () => {
       await runtime.updateSharedProjectSetup(projectId, { plansDir: 'docs/plans' });
       expect(await runtime.resolveSharedPlansDir(projectId)).toBe(path.join(repo, 'docs', 'plans'));
       expect(await runtime.resolveSharedPlansDir('project-test')).toBeNull();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('refuses a plans folder that a symbolic link leads out of the project', async () => {
+    const { runtime, tempRoot, cleanup } = await createRuntime();
+    try {
+      const repo = path.join(tempRoot, 'repo');
+      const outside = path.join(tempRoot, 'outside');
+      await mkdir(path.join(repo, '.openchamber'), { recursive: true });
+      await mkdir(outside, { recursive: true });
+      const projectId = createProjectIdFromPath(repo);
+      const outsideError = { code: 'plans_dir_outside_project' };
+
+      await symlink(outside, path.join(repo, '.openchamber', 'plans'), 'junction');
+      await expect(runtime.resolveSharedPlansDir(projectId)).rejects.toMatchObject(outsideError);
+
+      await symlink(outside, path.join(repo, 'docs'), 'junction');
+      await runtime.updateSharedProjectSetup(projectId, { plansDir: 'docs/plans' });
+      await expect(runtime.resolveSharedPlansDir(projectId)).rejects.toMatchObject(outsideError);
+
+      await symlink(path.join(tempRoot, 'gone'), path.join(repo, 'dangling'), 'junction');
+      await runtime.updateSharedProjectSetup(projectId, { plansDir: 'dangling/plans' });
+      await expect(runtime.resolveSharedPlansDir(projectId)).rejects.toMatchObject(outsideError);
+
+      // A link that stays inside the project is followed, and a folder still to be created is fine.
+      await mkdir(path.join(repo, 'notes'));
+      await symlink(path.join(repo, 'notes'), path.join(repo, 'team'), 'junction');
+      await runtime.updateSharedProjectSetup(projectId, { plansDir: 'team/plans' });
+      expect(await runtime.resolveSharedPlansDir(projectId)).toBe(path.join(repo, 'notes', 'plans'));
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('refuses to resolve the plans folder when the shared file cannot tell where it is', async () => {
+    const fs = await import('fs/promises');
+    let readError = null;
+    const { runtime, tempRoot, cleanup } = await createRuntime({
+      fsPromises: { ...fs, readFile: (file, ...rest) => (readError && String(file).endsWith('project.json') ? Promise.reject(readError) : fs.readFile(file, ...rest)) },
+    });
+    try {
+      const repo = path.join(tempRoot, 'repo');
+      await mkdir(path.join(repo, '.openchamber'), { recursive: true });
+      const projectId = createProjectIdFromPath(repo);
+      const sharedFile = path.join(repo, '.openchamber', 'project.json');
+
+      await writeFile(sharedFile, JSON.stringify({ version: 1, plansDir: 'docs/plans' }));
+      readError = Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      await expect(runtime.resolveSharedPlansDir(projectId)).rejects.toMatchObject({ code: 'shared_config_invalid' });
+      readError = null;
+
+      await writeFile(sharedFile, '{ broken');
+      await expect(runtime.resolveSharedPlansDir(projectId)).rejects.toMatchObject({ code: 'shared_config_invalid' });
+      await writeFile(sharedFile, JSON.stringify({ version: 1, plansDir: '../outside' }));
+      await expect(runtime.resolveSharedPlansDir(projectId)).rejects.toMatchObject({ code: 'shared_config_invalid' });
+
+      // A mistake elsewhere in the file still leaves the plans folder known.
+      await writeFile(sharedFile, JSON.stringify({ version: 1, setupWorktree: 'bun install', plansDir: 'docs/plans' }));
+      expect(await runtime.resolveSharedPlansDir(projectId)).toBe(path.join(repo, 'docs', 'plans'));
+      await writeFile(sharedFile, JSON.stringify({ version: 1, setupWorktree: 'bun install' }));
+      expect(await runtime.resolveSharedPlansDir(projectId)).toBe(path.join(repo, '.openchamber', 'plans'));
     } finally {
       await cleanup();
     }

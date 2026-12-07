@@ -2,12 +2,6 @@ import { create } from 'zustand';
 import { z } from 'zod';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 
-/**
- * The agent's todo list per session, owned by the server (`lib/session-todos`)
- * and read from OpenCode's experimental `todowrite` tool. A session is read
- * when the Work Status panel shows it; changes arrive whole on the control
- * stream (`session-todos-sync.ts`).
- */
 
 const sessionTodoSchema = z.object({
   content: z.string(),
@@ -20,7 +14,6 @@ const answerSchema = z.discriminatedUnion('state', [
   z.object({ revision: z.number(), state: z.literal('ready'), todos: z.array(sessionTodoSchema) }),
 ]);
 
-/** A list the server sent on the stream; `todos` null when it has to be read again. */
 export const sessionTodosEventSchema = z.object({
   revision: z.number(),
   sessionId: z.string().min(1).nullable(),
@@ -29,12 +22,6 @@ export const sessionTodosEventSchema = z.object({
 });
 export type SessionTodosEvent = z.infer<typeof sessionTodosEventSchema>;
 
-/**
- * `off` while the tool is off in the session's directory: nothing shows.
- * A failed read keeps what was shown and counts in `failures`, which the
- * panel's loader retries on (`useLoadSessionTodos`); a read that succeeds
- * clears it.
- */
 type SessionTodosEntry = {
   directory: string;
   state: 'loading' | 'off' | 'ready';
@@ -45,17 +32,35 @@ type SessionTodosEntry = {
 
 type SessionTodosState = {
   entries: Record<string, SessionTodosEntry>;
-  /** Reads the session's list; `isCurrent` drops an answer that arrives after a runtime switch. */
   load: (sessionId: string, directory: string, isCurrent?: () => boolean) => Promise<void>;
-  /** `isCurrent` fences the reads an event starts to the runtime that sent it. */
   applyEvent: (event: SessionTodosEvent, isCurrent: () => boolean) => void;
+  refresh: (directory: string | null, isCurrent: () => boolean) => void;
   reset: () => void;
 };
 
 const EMPTY: SessionTodo[] = [];
 
-// One read per session at a time; a demand during it earns one read after it.
-const inFlight = new Map<string, { promise: Promise<void>; again: boolean }>();
+type ReadSlot = { promise: Promise<void>; again: boolean | 'whileShown' };
+const inFlight = new Map<string, ReadSlot>();
+const shownCounts = new Map<string, number>();
+const staleSessions = new Set<string>();
+
+export const showSessionTodos = (sessionId: string): (() => void) => {
+  shownCounts.set(sessionId, (shownCounts.get(sessionId) ?? 0) + 1);
+  return () => {
+    const count = (shownCounts.get(sessionId) ?? 1) - 1;
+    if (count > 0) shownCounts.set(sessionId, count);
+    else shownCounts.delete(sessionId);
+  };
+};
+
+const readsAgain = (sessionId: string, slot: ReadSlot): boolean => {
+  if (slot.again !== 'whileShown' || shownCounts.has(sessionId)) return slot.again !== false;
+  staleSessions.add(sessionId);
+  return false;
+};
+
+export const isSessionTodosStale = (sessionId: string): boolean => staleSessions.has(sessionId);
 
 export const useSessionTodosStore = create<SessionTodosState>()((set, get) => {
   const commit = (sessionId: string, entry: SessionTodosEntry) => {
@@ -81,10 +86,24 @@ export const useSessionTodosStore = create<SessionTodosState>()((set, get) => {
     });
   };
 
+  const reload = (sessionId: string, entry: SessionTodosEntry, isCurrent: () => boolean) => {
+    if (!shownCounts.has(sessionId)) {
+      staleSessions.add(sessionId);
+      return;
+    }
+    const running = inFlight.get(sessionId);
+    if (running) {
+      running.again ||= 'whileShown';
+      return;
+    }
+    void get().load(sessionId, entry.directory, isCurrent).catch((error) => console.warn('[session-todos] failed to read', error));
+  };
+
   return {
     entries: {},
 
     load: (sessionId, directory, isCurrent = () => true) => {
+      staleSessions.delete(sessionId);
       const running = inFlight.get(sessionId);
       if (running) {
         running.again = true;
@@ -93,13 +112,13 @@ export const useSessionTodosStore = create<SessionTodosState>()((set, get) => {
       if (!get().entries[sessionId]) {
         set({ entries: { ...get().entries, [sessionId]: { directory, state: 'loading', todos: EMPTY, revision: null, failures: 0 } } });
       }
-      const slot = { promise: Promise.resolve(), again: false };
+      const slot: ReadSlot = { promise: Promise.resolve(), again: false };
       slot.promise = (async () => {
         try {
           do {
             slot.again = false;
             await read(sessionId, directory, isCurrent);
-          } while (slot.again && isCurrent());
+          } while (readsAgain(sessionId, slot) && isCurrent());
         } catch (error) {
           const entry = get().entries[sessionId];
           if (entry && isCurrent()) set({ entries: { ...get().entries, [sessionId]: { ...entry, failures: entry.failures + 1 } } });
@@ -113,41 +132,37 @@ export const useSessionTodosStore = create<SessionTodosState>()((set, get) => {
     },
 
     applyEvent: (event, isCurrent) => {
-      const { entries } = get();
-      const reload = (sessionId: string, entry: SessionTodosEntry) => {
-        void get().load(sessionId, entry.directory, isCurrent).catch((error) => console.warn('[session-todos] failed to read', error));
-      };
       if (event.sessionId === null) {
-        // A directory's config changed (the tool may have been turned on or
-        // off there), or with no directory, OpenCode's stream had a gap.
-        for (const [sessionId, entry] of Object.entries(entries)) {
-          if (event.directory === null || entry.directory === event.directory) reload(sessionId, entry);
-        }
+        get().refresh(event.directory, isCurrent);
         return;
       }
-      const entry = entries[event.sessionId];
-      // Only sessions someone looked at are kept.
+      const entry = get().entries[event.sessionId];
       if (!entry) return;
       if (event.todos === null) {
-        reload(event.sessionId, entry);
+        void get().load(event.sessionId, entry.directory, isCurrent).catch((error) => console.warn('[session-todos] failed to read', error));
         return;
       }
       commit(event.sessionId, { directory: entry.directory, state: 'ready', todos: event.todos, revision: event.revision, failures: 0 });
     },
 
+    refresh: (directory, isCurrent) => {
+      for (const [sessionId, entry] of Object.entries(get().entries)) {
+        if (directory === null || entry.directory === directory) reload(sessionId, entry, isCurrent);
+      }
+    },
+
     reset: () => {
       inFlight.clear();
+      staleSessions.clear();
       set({ entries: {} });
     },
   };
 });
 
-/** The session's list, or nothing while it is off, unknown or loading. */
 export const useSessionTodos = (sessionId: string | null): SessionTodo[] => useSessionTodosStore(
   (state) => (sessionId ? state.entries[sessionId]?.todos ?? EMPTY : EMPTY),
 );
 
-/** True once the server said the tool is on in the session's directory. */
 export const selectSessionTodosOn = (sessionId: string | null) => (state: SessionTodosState): boolean => (
   sessionId ? state.entries[sessionId]?.state === 'ready' : false
 );

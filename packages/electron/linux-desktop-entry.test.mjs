@@ -18,7 +18,7 @@ const makeLab = async (t) => {
   const dataHome = path.join(root, 'data');
   const systemData = path.join(root, 'system');
   const env = {
-    APPIMAGE: path.join(root, 'Downloads', 'OpenChamber-2.3.0-linux-x86_64.AppImage'),
+    APPIMAGE: path.join(root, 'Downloads', 'openflow-2.9.0-linux-x64.AppImage'),
     APPDIR: appDir,
     XDG_DATA_HOME: dataHome,
     XDG_DATA_DIRS: systemData,
@@ -45,8 +45,9 @@ test('a first AppImage launch writes a visible launcher entry and its icon', asy
   assert.deepEqual(await fs.readFile(lab.iconPath), ICON);
   const entry = await fs.readFile(lab.desktopPath, 'utf8');
   assert.match(entry, /^StartupWMClass=openflow$/m);
-  assert.match(entry, new RegExp(`^TryExec=${lab.env.APPIMAGE}$`, 'm'));
-  assert.match(entry, new RegExp(`^Icon=${lab.iconPath}$`, 'm'));
+  const entries = entry.split('\n').map((line) => line.replaceAll('\\\\', '\\'));
+  assert.ok(entries.includes(`TryExec=${lab.env.APPIMAGE}`));
+  assert.ok(entries.includes(`Icon=${lab.iconPath}`));
   assert.doesNotMatch(entry, /NoDisplay/);
 });
 
@@ -71,11 +72,12 @@ test('an entry the user hid with a menu editor stays hidden', async (t) => {
 test('a moved AppImage rewrites Exec and TryExec', async (t) => {
   const lab = await makeLab(t);
   await reconcileAppImageDesktopEntry({ env: lab.env, homeDir: lab.homeDir });
-  const moved = { ...lab.env, APPIMAGE: path.join(lab.homeDir, 'Apps', 'OpenChamber.AppImage') };
+  const moved = { ...lab.env, APPIMAGE: path.join(lab.homeDir, 'Apps', 'openflow.AppImage') };
   const result = await reconcileAppImageDesktopEntry({ env: moved, homeDir: lab.homeDir });
 
   assert.equal(result.changed, true);
-  assert.match(await fs.readFile(lab.desktopPath, 'utf8'), new RegExp(`^TryExec=${moved.APPIMAGE}$`, 'm'));
+  const entry = await fs.readFile(lab.desktopPath, 'utf8');
+  assert.ok(entry.split('\n').map((line) => line.replaceAll('\\\\', '\\')).includes(`TryExec=${moved.APPIMAGE}`));
 });
 
 test('an entry written by Gear Lever under the same name is left alone', async (t) => {

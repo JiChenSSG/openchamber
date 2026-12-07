@@ -25,15 +25,22 @@ interface BindingMatch {
   handler: ShortcutHandler;
 }
 
-/** Stateless with respect to the DOM; callers decide whether a consumed event is prevented. */
+const parsedBindings = new Map<ShortcutCombo, { binding: ShortcutCombo; parsed: ReturnType<typeof parseShortcut> }>();
+const parseBinding = (combo: ShortcutCombo) => {
+  let entry = parsedBindings.get(combo);
+  if (!entry) {
+    const binding = normalizeCombo(combo);
+    entry = { binding, parsed: parseShortcut(binding) };
+    parsedBindings.set(combo, entry);
+  }
+  return entry;
+};
+
 export class ShortcutDispatcher {
   private readonly now: () => number;
   private readonly timeoutMs: number;
   private prefix: string | undefined;
-  // The target the leader chord was pressed on. DOM-agnostic (opaque
-  // EventTarget): callers use it to decide whether an unmodified completion
-  // key arriving from an EDITABLE target is a deliberate sequence (same
-  // target as the arming press) or typing that must not be swallowed.
+  private prefixHandlers = new Set<ShortcutHandler>();
   private prefixTarget: EventTarget | null = null;
   private expiresAt = 0;
   private prefixSuspensionVersion = 0;
@@ -75,6 +82,9 @@ export class ShortcutDispatcher {
     ));
     if (leader) {
       this.prefix = leader.chords[0];
+      this.prefixHandlers = new Set(matches
+        .filter((match) => match.chords.length === 2 && match.chords[0] === this.prefix)
+        .map((match) => match.handler));
       this.prefixTarget = event.target;
       this.expiresAt = this.now() + this.timeoutMs;
       this.prefixSuspensionVersion = this.options.registry.getSuspensionVersion();
@@ -85,6 +95,7 @@ export class ShortcutDispatcher {
 
   clear(): void {
     this.prefix = undefined;
+    this.prefixHandlers = new Set();
     this.prefixTarget = null;
     this.expiresAt = 0;
     this.prefixSuspensionVersion = 0;
@@ -109,6 +120,7 @@ export class ShortcutDispatcher {
     if (
       this.now() >= this.expiresAt
       || this.prefixSuspensionVersion !== this.options.registry.getSuspensionVersion()
+      || !this.getMatches().some((match) => this.isPendingSequence(match))
     ) {
       this.clear();
       return false;
@@ -145,10 +157,14 @@ export class ShortcutDispatcher {
   }
 
   private getPrefixMatches(matches: BindingMatch[], event: KeyboardEvent): BindingMatch[] {
-    const sequences = matches.filter((match) => match.chords.length === 2 && match.chords[0] === this.prefix);
+    const sequences = matches.filter((match) => this.isPendingSequence(match));
     const exact = sequences.filter((match) => eventMatchesShortcut(event, match.chords[1]));
     if (exact.length > 0) return exact;
     return sequences.filter((match) => eventMatchesHeldSequenceKey(event, match.chords[0], match.chords[1]));
+  }
+
+  private isPendingSequence(match: BindingMatch): boolean {
+    return match.chords.length === 2 && match.chords[0] === this.prefix && this.prefixHandlers.has(match.handler);
   }
 
   private getMatches(): BindingMatch[] {
@@ -157,14 +173,11 @@ export class ShortcutDispatcher {
       const handlers = this.options.registry.getAll(actionId);
       if (handlers.length === 0) continue;
 
-      const binding = normalizeCombo(this.options.getBinding(actionId));
-      const parsed = parseShortcut(binding);
+      const { binding, parsed } = parseBinding(this.options.getBinding(actionId));
       if (!parsed || parsed.chords.some((chord) => !chord.key || chord.key === UNASSIGNED_SHORTCUT)) {
         continue;
       }
 
-      // One match per registration, in order: a handler that declines leaves
-      // the key to the next surface registered for the same action.
       const chords = binding.split(' ');
       for (const handler of handlers) matches.push({ chords, handler });
     }

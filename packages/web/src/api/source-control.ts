@@ -29,16 +29,20 @@ import type {
   ReadyChangeRequestInput,
   DraftChangeRequestInput,
   CommentInput,
+  CommentUpdateInput,
+  CommentDeleteInput,
   DiscussionCloseReason,
   DiscussionCommentInput,
   ReviewChangeRequestInput,
   ReviewCommentDeleteInput,
   ReviewCommentInput,
   ReviewCommentUpdateInput,
+  ReviewDismissInput,
   ReviewDiscardInput,
   SetDiscussionAnswerInput,
   SetDiscussionStateInput,
   SetStateInput,
+  IssueCloseReason,
   SetLabelsInput,
   SetReviewersInput,
   ThreadReplyInput,
@@ -50,7 +54,6 @@ import type {
   SourceControlDeviceFlowComplete,
   SourceControlDeviceFlowStart,
   SourceControlIdentity,
-  SourceControlEmptyMutationResult,
   SourceControlCreateMutationTarget,
   SourceControlExistingMutationTarget,
   SourceControlExpectedMutationTarget,
@@ -71,25 +74,29 @@ import type {
   SourceControlReadContext,
   SourceControlUser,
   UpdateChangeRequestInput,
+  UpdateIssueInput,
+  UpdateDiscussionInput,
   Label,
   RepositoryReferenceReviewer,
   RepositorySelector,
 } from '@openchamber/ui/lib/api/types';
 import { SourceControlInstanceAliasError, SourceControlInstanceOtherProviderError } from '@openchamber/ui/lib/api/types';
 import { runtimeFetch } from '@openchamber/ui/lib/runtime-fetch';
+import { branchWriteFlags, createItemWrites, writeFlags } from './source-control-item-writes';
 import type { RuntimeFetchOptions } from '@openchamber/ui/lib/runtime-fetch';
-import { isSafeRepositoryEndpoint, parseBindingResponse, resolveBindingReadiness } from '../../server/lib/source-control/binding-contract.js';
+import { parseBindingResponse, resolveBindingReadiness } from '../../server/lib/source-control/binding-contract.js';
 import { isExtensionProviderId, isProviderUserId } from '../../server/lib/source-control/provider-id.js';
 import type { SourceControlProviderDescriptor } from '@openchamber/ui/lib/source-control/providers/descriptor';
-import { fetchChangeRequestListStatuses, fetchChangeRequestReviewState, fetchRepositoryReferenceDetail, fetchRepositoryReferences, fetchRepositoryReferencesAcross } from './repository-references';
+import { fetchChangeRequestListStatuses, fetchChangeRequestReviewState, fetchRepositoryReferenceDetail, fetchRepositoryReferences, fetchRepositoryReferencesAcross, parseReviewSummaries } from './repository-references';
+import { hasExactKeys, parseEmptyMutationResult } from './source-control-mutation-result';
+import { isHttpUrl, parseSourceReferenceLinks } from './source-reference-link';
+import { parseRepositoryRemote } from './repository-remote';
 import { BUILT_IN_SOURCE_CONTROL_PROVIDERS, fetchSourceControlProviders, providerPath } from './source-control-providers';
+import { createBranchWrites } from './source-control-branch-writes';
+import { parseReviewerStates } from './review-state';
+import { isBooleanValue, isNonEmptyString, isNumberValue, isPositiveSafeInteger, isStringValue, type BoundaryScalar } from './boundary-guards';
 
-interface ErrorResponse {
-  error?: string;
-  code?: string;
-  /** The provider whose card an instance belongs on (`SOURCE_CONTROL_INSTANCE_OTHER_PROVIDER`). */
-  provider?: string;
-}
+interface ErrorResponse { error?: string; code?: string; provider?: string; }
 
 class SourceControlRequestError extends Error {
   constructor(message: string, readonly code?: string) {
@@ -167,7 +174,7 @@ interface UpdateBody extends MutationBody<SourceControlExistingMutationTarget> {
   body?: string;
 }
 
-interface MutationReceiptDTO extends ErrorResponse {
+export interface MutationReceiptDTO extends ErrorResponse {
   status: string;
   actor: { provider: string; instance: string; providerAccountId: string };
   target: {
@@ -184,7 +191,7 @@ interface MutationReceiptDTO extends ErrorResponse {
   result: MutationResultDTO;
 }
 
-interface MutationResultDTO {
+export interface MutationResultDTO {
   merged?: boolean;
   message?: string;
   outcome?: string;
@@ -195,13 +202,13 @@ interface MutationResultDTO {
   state?: string;
 }
 
-/** A review on the wire: `{ verdict, body? }` as before, or `{ votes, body? }` for a host that reviews by votes. */
+
 type ReviewBody = MutationBody<SourceControlExistingMutationTarget> & { body?: string } & (
   | { verdict: NonNullable<ReviewChangeRequestInput['verdict']> }
   | { votes: Record<string, number>; publishDrafts?: boolean }
 );
 
-type SourceControlFetch = (input: string, init?: RuntimeFetchOptions) => Promise<Response>;
+export type SourceControlFetch = (input: string, init?: RuntimeFetchOptions) => Promise<Response>;
 type PostBody =
   | { flowId: string }
   | { token: string; username?: string }
@@ -214,12 +221,16 @@ type PostBody =
   | (MutationBody<SourceControlExistingMutationTarget> & { body: string })
   | (MutationBody<SourceControlExistingMutationTarget> & { threadId: string; body: string })
   | (MutationBody<SourceControlExistingMutationTarget> & { threadId: string; resolved: boolean })
-  | (MutationBody<SourceControlExistingMutationTarget> & { state: SetStateInput['state'] })
-  | (MutationBody<SourceControlExistingMutationTarget> & { labels: string[] })
+  | (MutationBody<SourceControlExistingMutationTarget> & { state: SetStateInput['state']; reason?: IssueCloseReason })
+  | (MutationBody<SourceControlExistingMutationTarget> & { labels: string[]; add: string[]; remove: string[] })
+  | (MutationBody<SourceControlExistingMutationTarget> & { assignees: string[] })
   | (MutationBody<SourceControlExistingMutationTarget> & { reviewers: string[] })
   | (MutationBody<SourceControlExistingMutationTarget> & { body: string; replyTo?: string })
   | (MutationBody<SourceControlExistingMutationTarget> & { state: SetDiscussionStateInput['state']; reason?: DiscussionCloseReason })
   | (MutationBody<SourceControlExistingMutationTarget> & { commentId: string; answer: boolean })
+  | (MutationBody<SourceControlExistingMutationTarget> & { commentId: string; body: string })
+  | (MutationBody<SourceControlExistingMutationTarget> & { commentId: string })
+  | (MutationBody<SourceControlExistingMutationTarget> & { reviewId?: string; message?: string; dismissed?: boolean })
   | ReviewBody
   | MutationBody;
 
@@ -227,13 +238,7 @@ interface WebSourceControlAPIOptions {
   fetch?: SourceControlFetch;
 }
 
-/**
- * How each provider writes its instance, and its name for errors: seeded with
- * the built-in providers and replaced by whatever `providers()` last read, so
- * an instance is normalized the way the provider's descriptor says. A provider
- * no descriptor named yet reads as an origin, the form every self-hosted forge
- * uses.
- */
+
 type InstanceFormat = SourceControlProviderDescriptor['instances']['format'];
 const providerInstances = new Map<string, { format: InstanceFormat; label: string; pathStyle: boolean }>();
 
@@ -245,12 +250,7 @@ const rememberProviderInstances = (descriptors: ReadonlyArray<Pick<SourceControl
   }
 };
 
-/**
- * A project owner as `identity`'s provider allows it: never empty, except a
- * path-style provider's top-level project, whose owner is the empty string.
- * A provider whose descriptor has not been read yet may be path-style, so its
- * empty owner passes and the server, which knows the provider, validates it.
- */
+
 const isProjectOwner = (identity: SourceControlIdentity, owner: BoundaryScalar): owner is string => (
   isStringValue(owner)
     && (owner.trim().length > 0 || (owner === '' && providerInstances.get(identity.provider)?.pathStyle !== false))
@@ -293,7 +293,7 @@ const normalizeHostInstance = (identity: SourceControlIdentity): SourceControlId
   return { provider: identity.provider, instance: host };
 };
 
-const normalizeIdentity = (identity: SourceControlIdentity): SourceControlIdentity => {
+export const normalizeIdentity = (identity: SourceControlIdentity): SourceControlIdentity => {
   const normalized = (providerInstances.get(identity.provider)?.format ?? 'origin') === 'host'
     ? normalizeHostInstance(identity)
     : normalizeOriginInstance(identity);
@@ -310,17 +310,7 @@ const parseRepositoryContext = (payload: RepositoryContextDTO): SourceControlRep
     || Object.prototype.toString.call(payload.bare) !== '[object Boolean]' || !Array.isArray(payload.remotes)) {
     throw new Error('Source control response contained an invalid repository context');
   }
-  const remotes = payload.remotes.map((remote) => {
-    if (!remote || !isStringValue(remote.name) || !remote.name
-      || !isSafeRepositoryEndpoint(remote.fetch) || !isSafeRepositoryEndpoint(remote.push)) {
-      throw new Error('Source control response contained an invalid repository remote');
-    }
-    return {
-      name: remote.name,
-      fetch: { displayUrl: remote.fetch.displayUrl, fingerprint: remote.fetch.fingerprint },
-      push: { displayUrl: remote.push.displayUrl, fingerprint: remote.push.fingerprint },
-    };
-  });
+  const remotes = payload.remotes.map(parseRepositoryRemote);
   return { repositoryId: payload.repositoryId, configRevision: payload.configRevision, bare: payload.bare, remotes };
 };
 
@@ -433,7 +423,7 @@ const boundReadQuery = (context: SourceControlReadContext): URLSearchParams => {
   return query;
 };
 
-/** The projects a multi-project list could not read; their earlier items stay where the caller keeps them. */
+
 const parseIncompleteProjectIds = (ids: PageResult<never>['incompleteProjectIds']): string[] | undefined => {
   if (ids === undefined) return undefined;
   if (!Array.isArray(ids) || ids.some((id) => !isNonEmptyString(id))) {
@@ -442,7 +432,7 @@ const parseIncompleteProjectIds = (ids: PageResult<never>['incompleteProjectIds'
   return [...ids];
 };
 
-const post = <TResult extends ErrorResponse>(
+export const post = <TResult extends ErrorResponse>(
   fetch: SourceControlFetch,
   identity: SourceControlIdentity,
   path: string,
@@ -453,28 +443,17 @@ const post = <TResult extends ErrorResponse>(
   body: JSON.stringify(body),
 });
 
-type ExactKeyValue = MutationReceiptDTO
-  | MutationReceiptDTO['actor']
-  | MutationReceiptDTO['target']
-  | MutationReceiptDTO['target']['project']
-  | MutationResultDTO;
-
-const hasExactKeys = (value: ExactKeyValue, keys: readonly string[]): boolean => {
-  const actual = Object.keys(value);
-  return actual.length === keys.length && actual.every((key) => keys.includes(key));
-};
-
-function mutationBody(
+export function mutationBody(
   payload: SourceControlMutationContext<SourceControlCreateMutationTarget>,
   identity: SourceControlIdentity,
   operation: 'create',
 ): MutationBody<SourceControlCreateMutationTarget>;
-function mutationBody(
+export function mutationBody(
   payload: SourceControlMutationContext<SourceControlExistingMutationTarget>,
   identity: SourceControlIdentity,
   operation: 'existing',
 ): MutationBody<SourceControlExistingMutationTarget>;
-function mutationBody(
+export function mutationBody(
   payload: SourceControlMutationContext,
   identity: SourceControlIdentity,
   operation: 'create' | 'existing',
@@ -541,7 +520,7 @@ const mutationTargetMatches = (
   && (context.target.base === undefined || target.base === context.target.base)
   && (context.target.headSha === undefined || target.headSha === context.target.headSha);
 
-const parseMutationReceipt = <TResult>(
+export const parseMutationReceipt = <TResult>(
   payload: MutationReceiptDTO,
   context: SourceControlMutationContext,
   identity: SourceControlIdentity,
@@ -589,11 +568,6 @@ const parseMutationReceipt = <TResult>(
   };
 };
 
-const parseEmptyMutationResult = (result: MutationResultDTO): SourceControlEmptyMutationResult => {
-  if (!hasExactKeys(result, [])) throw new Error('Source control response contained an invalid mutation result');
-  return {};
-};
-
 const MERGE_OUTCOMES = ['queued', 'merging', 'auto-merge', 'cancelled'] as const;
 const mergeOutcomeOf = (value: string): SourceControlMergeMutationResult['outcome'] | null => (
   MERGE_OUTCOMES.find((outcome) => outcome === value) ?? null
@@ -632,17 +606,16 @@ interface RepositoryChoicesDTO extends ErrorResponse {
   items?: Array<{ name?: string; color?: string; id?: string; login?: string; avatarUrl?: string }>;
 }
 
-/** Labels or reviewer candidates of one project in the bound repository's network. */
+
 const readRepositoryChoices = async (
-  fetch: SourceControlFetch,
-  context: SourceControlReadContext,
-  project: RepositorySelector,
-  path: string,
+  fetch: SourceControlFetch, context: SourceControlReadContext, project: RepositorySelector,
+  path: string, role?: 'assignee' | 'reviewer',
 ): Promise<NonNullable<RepositoryChoicesDTO['items']>> => {
   const identity = normalizeIdentity(context);
   const query = boundReadQuery(context);
   query.set('owner', project.owner);
   query.set('repo', project.repo);
+  if (role) query.set('role', role);
   const payload = await request<RepositoryChoicesDTO>(fetch, identity, path, {}, query);
   if (payload.connected !== true) throw new Error(`${providerLabel(identity)} is not connected`);
   if (!Array.isArray(payload.items)) throw new Error('Source control response contained an invalid list');
@@ -663,7 +636,7 @@ const parseReviewerChoices = (items: NonNullable<RepositoryChoicesDTO['items']>)
   return item.avatarUrl ? { id: item.id, login: item.login, avatarUrl: item.avatarUrl } : { id: item.id, login: item.login };
 });
 
-const parseStateMutationResult = (result: MutationResultDTO): SourceControlStateMutationResult => {
+export const parseStateMutationResult = (result: MutationResultDTO): SourceControlStateMutationResult => {
   if (!hasExactKeys(result, ['state']) || (result.state !== 'open' && result.state !== 'closed')) {
     throw new Error('Source control response contained an invalid state result');
   }
@@ -895,8 +868,11 @@ const parseSourceIssue = (issue: Issue, identity: SourceControlIdentity): Issue 
   if (issue.author !== undefined) result.author = issue.author ? parseSourceUser(issue.author, identity) : null;
   if (issue.assignees !== undefined) result.assignees = issue.assignees.map((user) => parseSourceUser(user, identity));
   if (issue.labels !== undefined) result.labels = issue.labels.map((label) => ({ name: label.name, color: label.color }));
+  Object.assign(result, writeFlags(issue));
   if (issue.createdAt) result.createdAt = issue.createdAt;
   if (issue.updatedAt) result.updatedAt = issue.updatedAt;
+  const references = parseSourceReferenceLinks(issue.references);
+  if (references.length > 0) result.references = references;
   return result;
 };
 
@@ -912,7 +888,7 @@ const parseSourceCommit = (commit: ChangeRequestCommit): ChangeRequestCommit => 
 
 const STACK_LAYER_STATES = ['open', 'closed', 'merged'] as const;
 
-/** A merge request chain as the server read it; its layers are bottom first. */
+
 const parseSourceStack = (stack: PullRequestStack): PullRequestStack => {
   if (!stack || !isNonEmptyString(stack.base) || !Array.isArray(stack.layers)
     || (stack.number !== null && !Number.isSafeInteger(stack.number))) {
@@ -932,7 +908,7 @@ const parseSourceStack = (stack: PullRequestStack): PullRequestStack => {
   };
 };
 
-/** The stack a context names; one that does not hold together is unknown, never a failed read of the rest. */
+
 const parseOptionalStack = (stack: PullRequestStack): PullRequestStack | undefined => {
   try {
     return parseSourceStack(stack);
@@ -1030,46 +1006,34 @@ const parseSourceComment = (comment: IssueComment, identity: SourceControlIdenti
     || !hasMatchingIdentity(comment, identity)
     || (comment.author !== undefined && comment.author !== null && !hasMatchingIdentity(comment.author, identity))
     || (comment.createdAt !== undefined && !isNonEmptyString(comment.createdAt))
-    || (comment.updatedAt !== undefined && !isNonEmptyString(comment.updatedAt))) {
+    || (comment.updatedAt !== undefined && !isNonEmptyString(comment.updatedAt))
+    || (comment.canUpdate !== undefined && !isBooleanValue(comment.canUpdate))
+    || (comment.canDelete !== undefined && !isBooleanValue(comment.canDelete))) {
     throw new Error('Source control response contained an invalid comment');
   }
   const thread = comment.thread;
   if (thread !== undefined && (!thread || !isValidId(thread.id) || !isBooleanValue(thread.resolved)
     || !isBooleanValue(thread.resolvable) || !isBooleanValue(thread.first)
     || (thread.canResolve !== undefined && !isBooleanValue(thread.canResolve))
-    || (thread.canReply !== undefined && !isBooleanValue(thread.canReply)))) {
+    || (thread.canReply !== undefined && !isBooleanValue(thread.canReply)) || (thread.outdated !== undefined && !isBooleanValue(thread.outdated)))) {
     throw new Error('Source control response contained an invalid comment thread');
   }
   const result: IssueComment = { ...identity, id: String(comment.id), url: comment.url, body: comment.body };
   if (thread) {
-    result.thread = { id: String(thread.id), resolved: thread.resolved, resolvable: thread.resolvable, first: thread.first };
+    result.thread = { id: String(thread.id), resolved: thread.resolved, resolvable: thread.resolvable, first: thread.first }; if (thread.outdated === true) result.thread.outdated = true;
     if (thread.canResolve !== undefined) result.thread.canResolve = thread.canResolve;
     if (thread.canReply !== undefined) result.thread.canReply = thread.canReply;
   }
   if (comment.author) result.author = parseSourceUser(comment.author, identity);
   if (comment.createdAt) result.createdAt = comment.createdAt;
   if (comment.updatedAt) result.updatedAt = comment.updatedAt;
+  if (comment.canUpdate !== undefined) result.canUpdate = comment.canUpdate;
+  if (comment.canDelete !== undefined) result.canDelete = comment.canDelete;
   return result;
 };
 
-type BoundaryScalar = string | number | boolean | null | undefined;
-const isStringValue = (value: BoundaryScalar): value is string => Object.prototype.toString.call(value) === '[object String]';
-const isBooleanValue = (value: BoundaryScalar): value is boolean => Object.prototype.toString.call(value) === '[object Boolean]';
-const isNumberValue = (value: BoundaryScalar): value is number => Object.prototype.toString.call(value) === '[object Number]';
-const isNonEmptyString = (value: BoundaryScalar): value is string => isStringValue(value) && value.trim().length > 0;
-const isPositiveSafeInteger = (value: BoundaryScalar): value is number => isNumberValue(value) && Number.isSafeInteger(value) && value >= 1;
-// A binding revision of 0 is the unbound repository, read with the account the client is signed in to.
 const isNonNegativeSafeInteger = (value: BoundaryScalar): value is number => isNumberValue(value) && Number.isSafeInteger(value) && value >= 0;
 const isValidId = (value: string | number | undefined): boolean => isNonEmptyString(value) || Number.isFinite(value);
-const isHttpUrl = (value: BoundaryScalar): value is string => {
-  if (!isNonEmptyString(value)) return false;
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' || url.protocol === 'http:';
-  } catch {
-    return false;
-  }
-};
 const hasMatchingIdentity = (
   value: { provider?: string; instance?: string } | null | undefined,
   identity: SourceControlIdentity,
@@ -1086,7 +1050,7 @@ const parsePageFields = (page: number | undefined, hasMore: boolean | undefined)
   }
   return { page, hasMore };
 };
-/** A page of a list, with the projects it could not read when the server named any. */
+
 const parsePage = <TItem>(payload: PageResult<TItem>, items: TItem[]): PageResult<TItem> => {
   const result: PageResult<TItem> = { items, ...parsePageFields(payload.page, payload.hasMore) };
   const incompleteProjectIds = parseIncompleteProjectIds(payload.incompleteProjectIds);
@@ -1154,10 +1118,11 @@ const parseAuthAccounts = (
     || !isPositiveSafeInteger(account.credentialRevision) || !isNonEmptyString(account.providerUserId)
     || !['available', 'unavailable'].includes(account.providerUserStatus)
     || !isBooleanValue(account.current) || !['oauth', 'pat', 'cli'].includes(account.source)
-    || !['valid', 'invalid'].includes(account.status)) {
+    || !['valid', 'invalid'].includes(account.status)
+    || (account.usable !== undefined && !isBooleanValue(account.usable))) {
     throw new Error('Source control response contained an invalid auth credential');
   }
-  return {
+  const result: SourceControlAuthAccount = {
     id: account.id,
     credentialId: account.credentialId,
     credentialRevision: account.credentialRevision,
@@ -1169,6 +1134,9 @@ const parseAuthAccounts = (
     source: account.source,
     status: account.status,
   };
+
+  if (account.usable !== undefined) result.usable = account.usable;
+  return result;
 });
 
 const parseProviderAuthStatus = (payload: ProviderAuthStatusDTO, identity: SourceControlIdentity): SourceControlAuthStatus => {
@@ -1212,6 +1180,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
   const fetch = options.fetch ?? runtimeFetch;
 
   return {
+    ...createBranchWrites(fetch),
     repositoryContext: async (directory) => parseRepositoryContext(await repositoryRequest<RepositoryContextDTO>(
       fetch, '/api/source-control/repository-context', directory,
     )),
@@ -1393,6 +1362,55 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/create', body);
       return parseMutationReceipt(result, payload, identity, parseCreateMutationResult);
     },
+    issueUpdate: async (payload: UpdateIssueInput) => {
+      const identity = normalizeIdentity(payload);
+      const body: UpdateBody = { ...mutationBody(payload, identity, 'existing'), title: payload.title };
+      if (payload.body !== undefined) body.body = payload.body;
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/issues/update', body);
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
+    changeRequestCommentUpdate: async (payload: CommentUpdateInput) => {
+      const identity = normalizeIdentity(payload);
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/comment/update', {
+        ...mutationBody(payload, identity, 'existing'), commentId: payload.commentId, body: payload.body,
+      });
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
+    changeRequestCommentDelete: async (payload: CommentDeleteInput) => {
+      const identity = normalizeIdentity(payload);
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/comment/delete', {
+        ...mutationBody(payload, identity, 'existing'), commentId: payload.commentId,
+      });
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
+    issueCommentUpdate: async (payload: CommentUpdateInput) => {
+      const identity = normalizeIdentity(payload);
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/issues/comment/update', {
+        ...mutationBody(payload, identity, 'existing'), commentId: payload.commentId, body: payload.body,
+      });
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
+    issueCommentDelete: async (payload: CommentDeleteInput) => {
+      const identity = normalizeIdentity(payload);
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/issues/comment/delete', {
+        ...mutationBody(payload, identity, 'existing'), commentId: payload.commentId,
+      });
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
+    discussionCommentUpdate: async (payload: CommentUpdateInput) => {
+      const identity = normalizeIdentity(payload);
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/discussions/comment/update', {
+        ...mutationBody(payload, identity, 'existing'), commentId: payload.commentId, body: payload.body,
+      });
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
+    discussionCommentDelete: async (payload: CommentDeleteInput) => {
+      const identity = normalizeIdentity(payload);
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/discussions/comment/delete', {
+        ...mutationBody(payload, identity, 'existing'), commentId: payload.commentId,
+      });
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
     changeRequestUpdate: async (payload: UpdateChangeRequestInput) => {
       const identity = normalizeIdentity(payload);
       const body: UpdateBody = { ...mutationBody(payload, identity, 'existing'), title: payload.title };
@@ -1449,7 +1467,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     changeRequestReview: async (payload: ReviewChangeRequestInput) => {
       const identity = normalizeIdentity(payload);
       const context = mutationBody(payload, identity, 'existing');
-      // Exactly one of the two: a verdict as before, or votes; never both, never a guess between them.
+
       let body: ReviewBody;
       if (payload.votes !== undefined) {
         const entries = Object.entries(payload.votes);
@@ -1495,6 +1513,11 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/review/discard', mutationBody(payload, identity, 'existing'));
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
+    changeRequestDismissReview: async (payload: ReviewDismissInput) => {
+      const identity = normalizeIdentity(payload);
+      const body = { ...mutationBody(payload, identity, 'existing'), reviewId: payload.reviewId, message: payload.message, dismissed: payload.dismissed };
+      return parseMutationReceipt(await post<MutationReceiptDTO>(fetch, identity, '/pr/review/dismiss', body), payload, identity, parseEmptyMutationResult);
+    },
     changeRequestSetState: async (payload: SetStateInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/state', {
@@ -1502,24 +1525,18 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       });
       return parseMutationReceipt(result, payload, identity, parseStateMutationResult);
     },
-    issueSetState: async (payload: SetStateInput) => {
-      const identity = normalizeIdentity(payload);
-      const result = await post<MutationReceiptDTO>(fetch, identity, '/issues/state', {
-        ...mutationBody(payload, identity, 'existing'), state: payload.state,
-      });
-      return parseMutationReceipt(result, payload, identity, parseStateMutationResult);
-    },
+    ...createItemWrites(fetch),
     changeRequestSetLabels: async (payload: SetLabelsInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/pr/labels', {
-        ...mutationBody(payload, identity, 'existing'), labels: payload.labels,
+        ...mutationBody(payload, identity, 'existing'), labels: payload.labels, add: payload.add, remove: payload.remove,
       });
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
     issueSetLabels: async (payload: SetLabelsInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/issues/labels', {
-        ...mutationBody(payload, identity, 'existing'), labels: payload.labels,
+        ...mutationBody(payload, identity, 'existing'), labels: payload.labels, add: payload.add, remove: payload.remove,
       });
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
@@ -1537,7 +1554,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       await request<ErrorResponse>(fetch, identity, '/read-cache/refresh', { method: 'POST' }, query);
     },
     referenceLabels: async (context, project) => parseLabelChoices(await readRepositoryChoices(fetch, context, project, '/references/labels')),
-    referenceReviewers: async (context, project) => parseReviewerChoices(await readRepositoryChoices(fetch, context, project, '/references/reviewers')),
+    referenceReviewers: async (context, project, role) => parseReviewerChoices(await readRepositoryChoices(fetch, context, project, '/references/reviewers', role)),
     issueComment: async (payload: CommentInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/issues/comment', {
@@ -1547,7 +1564,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     },
     discussionComment: async (payload: DiscussionCommentInput) => {
       const identity = normalizeIdentity(payload);
-      // A reply names the comment whose thread it answers; a comment of its own names none.
+
       const body: MutationBody<SourceControlExistingMutationTarget> & { body: string; replyTo?: string } = {
         ...mutationBody(payload, identity, 'existing'), body: payload.body,
       };
@@ -1558,7 +1575,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     discussionSetState: async (payload: SetDiscussionStateInput) => {
       const identity = normalizeIdentity(payload);
       const context = mutationBody(payload, identity, 'existing');
-      // Closing names its reason; reopening names none.
+
       const result = await post<MutationReceiptDTO>(fetch, identity, '/discussions/state', payload.state === 'closed'
         ? { ...context, state: 'closed', reason: payload.reason }
         : { ...context, state: 'open' });
@@ -1571,10 +1588,17 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       });
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
+    discussionUpdate: async (payload: UpdateDiscussionInput) => {
+      const identity = normalizeIdentity(payload);
+      const body: UpdateBody = { ...mutationBody(payload, identity, 'existing'), title: payload.title };
+      if (payload.body !== undefined) body.body = payload.body;
+      const result = await post<MutationReceiptDTO>(fetch, identity, '/discussions/update', body);
+      return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
+    },
     discussionSetLabels: async (payload: SetLabelsInput) => {
       const identity = normalizeIdentity(payload);
       const result = await post<MutationReceiptDTO>(fetch, identity, '/discussions/labels', {
-        ...mutationBody(payload, identity, 'existing'), labels: payload.labels,
+        ...mutationBody(payload, identity, 'existing'), labels: payload.labels, add: payload.add, remove: payload.remove,
       });
       return parseMutationReceipt(result, payload, identity, parseEmptyMutationResult);
     },
@@ -1585,6 +1609,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       if (listOptions?.query) query.set('query', listOptions.query);
       if (listOptions?.state) query.set('state', listOptions.state);
       if (listOptions?.people) query.set('people', listOptions.people);
+      for (const label of listOptions?.labels ?? []) query.append('label', label);
       const payload = await request<PageResult<ChangeRequest> & ErrorResponse>(fetch, normalized, '/pulls/list', {}, query);
       if (!payload || !Array.isArray(payload.items)) throw new Error('Source control response contained invalid change requests');
       return parsePage(payload, payload.items.map((item) => parseSourceChangeRequest(item, normalized)));
@@ -1596,6 +1621,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       if (contextOptions?.includeDiff) query.set('diff', '1');
       if (contextOptions?.includeCIDetails) query.set('checkDetails', '1');
       if (contextOptions?.includeTimeline) query.set('timeline', '1');
+      if (contextOptions?.includeReferences) query.set('references', '1');
       if (contextOptions?.revision) query.set('revision', contextOptions.revision);
       if (contextOptions?.project) {
         query.set('owner', contextOptions.project.owner);
@@ -1613,19 +1639,22 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
         ci: parseSourceCI(payload.ci, normalized),
         fetchedAt: payload.fetchedAt,
       };
-      // Only the preview's timeline asks for commits and verdicts.
+
       if (payload.commits) {
         result.commits = payload.commits.map(parseSourceCommit);
         result.commitsComplete = payload.commitsComplete !== false;
         result.verdicts = (payload.verdicts ?? []).map((verdict) => parseSourceVerdict(verdict, normalized));
         if (payload.reviewers) result.reviewers = payload.reviewers.map((user) => parseSourceUser(user, normalized));
       }
+      const references = parseSourceReferenceLinks(payload.references);
+      if (references.length > 0) result.references = references;
       if (payload.stack === null) result.stack = null;
       else if (payload.stack !== undefined) {
         const stack = parseOptionalStack(payload.stack);
         if (stack) result.stack = stack;
       }
-      // A review host's labels, requirements and revisions; absent for every other host.
+      const reviewerStates = payload.reviewerStates === undefined ? undefined : parseReviewerStates(payload.reviewerStates, normalized, parseSourceUser);
+      if (reviewerStates) result.reviewerStates = reviewerStates;
       if (payload.voteLabels !== undefined) {
         if (!Array.isArray(payload.voteLabels)) throw new Error('Source control response contained invalid vote labels');
         result.voteLabels = payload.voteLabels.map((label) => parseSourceVoteLabel(label, normalized));
@@ -1638,6 +1667,10 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
         if (!Array.isArray(payload.revisions)) throw new Error('Source control response contained invalid revisions');
         result.revisions = payload.revisions.map((revision) => parseSourceRevision(revision, normalized));
       }
+      Object.assign(result, branchWriteFlags(payload));
+      const reviews = parseReviewSummaries(payload.reviews);
+      if (reviews) result.reviews = reviews;
+      if (payload.canDismissReviews === true || payload.canDismissReviews === false) result.canDismissReviews = payload.canDismissReviews;
       return result;
     },
 
@@ -1648,19 +1681,21 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
       if (listOptions?.query) query.set('query', listOptions.query);
       if (listOptions?.state) query.set('state', listOptions.state);
       if (listOptions?.people) query.set('people', listOptions.people);
+      for (const label of listOptions?.labels ?? []) query.append('label', label);
       const payload = await request<PageResult<Issue> & ErrorResponse>(fetch, normalized, '/issues/list', {}, query);
       if (!payload || !Array.isArray(payload.items)) throw new Error('Source control response contained invalid issues');
       return parsePage(payload, payload.items.map((item) => parseSourceIssue(item, normalized)));
     },
-    issueGet: async (context, number, projectSelector) => {
+    issueGet: async (context, number, projectSelector, readOptions): Promise<Issue | null> => {
       const normalized = normalizeIdentity(context);
       const query = boundReadQuery(context);
       query.set('number', String(number));
+      if (readOptions?.includeReferences) query.set('references', '1');
       if (projectSelector) {
         query.set('owner', projectSelector.owner);
         query.set('repo', projectSelector.name);
       }
-      // Null is an issue outside the bound repository network.
+
       const payload = await request<(Issue & ErrorResponse) | null>(fetch, normalized, '/issues/get', {}, query);
       return payload === null ? null : parseSourceIssue(payload, normalized);
     },
@@ -1697,7 +1732,7 @@ export const createWebSourceControlAPI = (options: WebSourceControlAPIOptions = 
     },
     references: (context, referenceOptions) => fetchRepositoryReferences(fetch, context, referenceOptions),
     referencesAcross: (contexts, referenceOptions) => fetchRepositoryReferencesAcross(fetch, contexts, referenceOptions),
-    referenceDetail: (context, item) => fetchRepositoryReferenceDetail(fetch, context, item),
+    referenceDetail: (context, item, readOptions) => fetchRepositoryReferenceDetail(fetch, context, item, readOptions),
     changeRequestListStatuses: (context, refs) => fetchChangeRequestListStatuses(fetch, context, refs),
   };
 };

@@ -5,6 +5,8 @@ import { Window } from 'happy-dom';
 import { SessionTimelineRowBody } from './SessionTimelineRowBody';
 import { MobileTwoLineLayout } from '@/apps/mobileSidebar/mobileRowParts';
 import { useProjectsStore } from '@/stores/useProjectsStore';
+import { compile } from 'tailwindcss';
+import { resolveSessionRowActionLayout } from './sessionRowLayout';
 
 let browser: Window;
 let root: Root;
@@ -70,6 +72,32 @@ test('an empty detailed line disappears and returns when metadata arrives', asyn
   expect(document.querySelector('div.h-4')).not.toBeNull();
 });
 
+test('covered row metadata stays invisible while its menu is open and returns when closed', async () => {
+  const utilities = await compile('@tailwind utilities;');
+  const stylesheet = document.createElement('style');
+  document.head.append(stylesheet);
+  for (const open of [false, true, false]) {
+    const layout = resolveSessionRowActionLayout({
+      isVSCode: false, alwaysShowActions: false, archivedBucket: false,
+      mobileVariant: false, canTrackWork: false, isTimelineRow: true,
+      isOneLineTimelineRow: true, isSessionMenuOpen: open,
+    });
+    stylesheet.textContent = utilities.build(layout.coveredMetaFadeClass.split(' '));
+    await act(async () => renderRow(true, false, {
+      timeSlot: <span data-duration>1m</span>,
+      hideMetaOnHoverClass: layout.coveredMetaFadeClass,
+    }));
+    const duration = document.querySelector('[data-duration]');
+    expect(duration).not.toBeNull();
+    let opacity = 1;
+    for (let node = duration; node; node = node.parentElement) {
+      const value = window.getComputedStyle(node).opacity || '1';
+      opacity *= parseFloat(value) / (value.endsWith('%') ? 100 : 1);
+    }
+    expect(opacity).toBe(open ? 0 : 1);
+  }
+});
+
 // An extension's mark comes and goes while the app runs, so it must not
 // change the row's height: it never opens the second line by itself.
 test('an extension mark opens no second line and rides in the first line until something else opens it', async () => {
@@ -99,25 +127,38 @@ test('an extension mark opens no second line and rides in the first line until s
   expect(order(document.body)).toEqual(['goal', 'pr', 'marks', 'badges']);
 });
 
-test('a branch name opens its line without an icon, and the chevron sits over it on hover', async () => {
+test('a title mark stands right before the title on the first line, with or without a second line', async () => {
+  const titleMark = <span data-title-mark />;
+  for (const overrides of [{ titleMark }, { titleMark, branchLabel: 'main', marks: <span data-mark /> }]) {
+    await act(async () => renderRow(false, false, overrides));
+    // The mark sits in a column as wide as the second line's project mark, so both marks share one axis.
+    const column = document.querySelector('[data-title-mark]')?.parentElement;
+    expect(column?.className).toContain('size-3');
+    expect(column?.parentElement?.className).toContain('h-5');
+    expect(column?.nextElementSibling?.textContent).toBe(title);
+    // The title starts after the column, so its hover fade moves in by the column and the gap.
+    expect(column?.nextElementSibling?.className).toContain('[--oc-actions-inset:1rem]');
+    expect(document.querySelectorAll('[data-title-mark]')).toHaveLength(1);
+  }
+  // A title mark alone opens no second line.
+  await act(async () => renderRow(false, false, { titleMark }));
+  expect(document.querySelector('.h-4')).toBeNull();
+});
+
+test('a branch name opens its line without an icon, and the chevron takes its own place before it', async () => {
   const toggle = <button data-toggle>Expand</button>;
   for (const withProject of [false, true]) {
     await act(async () => renderRow(false, withProject, { branchLabel: 'main' }));
     expect(document.querySelector('[href="#oc-git-branch"]')).toBeNull();
   }
-  // Pointer layouts: the chevron overlays the name's start, which fades under it.
-  await act(async () => renderRow(false, false, { branchLabel: 'main', leadToggle: toggle, leadMaskClassName: 'mask-on-hover' }));
-  const name = Array.from(document.querySelectorAll('span')).find((node) => node.textContent === 'main');
-  expect(name?.className).toContain('mask-on-hover');
-  expect(document.querySelector('[data-toggle]')?.parentElement?.className).toContain('absolute');
-  // Touch layouts show the chevron always, so it takes its own place before the name.
+  // The chevron is in the line's flow, so the whole name stays readable after it.
   await act(async () => renderRow(false, false, { branchLabel: 'main', leadToggle: toggle }));
-  expect(Array.from(document.querySelectorAll('span')).find((node) => node.textContent === 'main')?.className).not.toContain('mask-on-hover');
-  expect(document.querySelector('[data-toggle]')?.parentElement?.className).not.toContain('absolute');
-  // A space keeps its mark, and the chevron stands on it.
-  await act(async () => renderRow(false, false, { branchLabel: 'Fix login', spaceMark: 'Space', leadToggle: toggle, leadMaskClassName: 'mask-on-hover' }));
-  expect(document.querySelector('[href="#oc-instance"]')).not.toBeNull();
-  expect(Array.from(document.querySelectorAll('span')).find((node) => node.textContent === 'Fix login')?.className).not.toContain('mask-on-hover');
+  const slot = document.querySelector('[data-toggle]')?.parentElement;
+  expect(slot?.className).not.toContain('absolute');
+  expect(slot?.nextElementSibling?.textContent).toBe('main');
+  // A space's mark shares the chevron's place.
+  await act(async () => renderRow(false, false, { branchLabel: 'Fix login', spaceMark: 'Space', leadToggle: toggle }));
+  expect(document.querySelector('[data-toggle]')?.parentElement?.querySelector('[href="#oc-instance"]')).not.toBeNull();
 });
 
 test('a zone row prints its project name once there are several projects, and the name gives way before the branch', async () => {

@@ -34,6 +34,12 @@ write fails keeps the old title and is reported.
 The run's model and agent are set on the session at creation (`selection`),
 because v2 pins a session to a model instead of taking one per prompt.
 
+A run launched from a draft in an isolated space (`spaceDirectory`) creates every
+session in that space's folder and binds it through the space's own route, since a
+session in the project would run on the host. It gets no worktrees: the host refuses
+worktree routes for a space. Added lanes and fusions follow their first session.
+A launch from a space being made or stopped is refused.
+
 A failed binding attempts to delete only that newly created session. Worktrees
 are retained because setup may already have written files. A lane, added lane
 or code fusion whose new worktree never populated has nothing in it; that
@@ -51,6 +57,19 @@ session again without any stored "resolved" state. Parsed identities are cached
 per session object (records are replaced on update), so the index can be
 rebuilt on every session-list change. Lanes sort by variant then creation;
 fusions come first.
+
+### Why the index resolves the legacy scope lazily and keeps its last result
+
+`RunAutoFusion` rebuilds the index on every streamed step of any session,
+because each step changes the deferred spend and the live records. Resolving
+every session's project scope (a worktree lookup and a path normalization) per
+step cost more than the rest of the index together, and only a session whose
+title names a run without membership metadata reads that scope.
+`readMultiRunIdentityWith` therefore asks for the scope only in that case and
+caches whether the identity read it. The index itself reads only the sessions
+that carry an identity, so `buildMultiRunIndex` returns the index it built last
+when those members are the same records with the same identities in the same
+order.
 
 Consumers: the sidebar row model and mobile sheet (see the sidebar
 DOCUMENTATION), the overview (`useMultiRun`), the header title
@@ -84,21 +103,45 @@ destroy the work. `keep.keepRunMember` therefore, for every member other than
 the kept one:
 
 1. revalidates membership against the server record;
-2. snapshots its worktree (`snapshotGitWorktree`, see the git service
-   DOCUMENTATION) into `refs/openchamber/runs/<group>/<session>`: tracked,
-   staged, unstaged and untracked-but-not-ignored files, with the real index,
-   HEAD and branch untouched;
-3. archives its chat;
-4. removes its worktree and local branch, unless another active chat still
-   lives there.
+2. archives its chat;
+3. archives its worktree the way the sidebar's "Archive worktree" does
+   (`worktreeArchive.archiveWorktreeOfArchivedChats`): teardown, then a
+   `refs/openchamber/archive/<id>` record listing the member and its
+   subagents, the worktree folder removed and the branch kept. Unless another
+   active chat still lives anywhere inside it; the worktree and branch then
+   stay, and the toast names the run that stayed.
+
+A runtime without worktree archives (VS Code) keeps the older path instead:
+the worktree is snapshotted into `refs/openchamber/runs/<group>/<session>`
+before step 2 (`snapshotGitWorktree`, see the git service DOCUMENTATION), and
+step 3 removes the worktree and its local branch.
+
+### Why Keep archives the worktree and not only a snapshot
+
+The confirmation promises the other run's work stays recoverable. Restoring an
+archived chat looks only for a worktree archive record that lists the chat
+(`relocateRestoredSession`); a run snapshot has no reader in the app. With
+only the snapshot, restoring the chat moved it into the project folder and the
+branch and files were reachable only through git.
 
 A member of a project opened on a folder of its repository runs in that folder
 of its worktree (`<worktree>/ai`). `memberLocation.locateRunMember` finds the
 checkout that holds the member's directory and never answers a checkout that
 holds a registered project: git lists the primary checkout `repo` among the
 worktrees of the project `repo/ai`, and removing it would remove the project.
-OpenCode lists sessions by exact directory, so step 4 asks both the worktree
-root and the member's folder for other active chats.
+
+### Why step 3 lists every session and not the worktree's directories
+
+OpenCode lists sessions by exact directory. Asking only the worktree root and
+the member's folder missed a chat moved into another folder of the worktree
+(`<worktree>/src`), so Keep deleted the checkout under a live chat, and the chat
+vanished from the sidebar with it. Step 3 lists every session right before each
+removal, so a chat that moved in meanwhile still counts, and keeps a worktree
+when a session lies inside it (`worktreeUse.sessionsInWorktree`, the prefix test
+the rest of the app uses) whose parent chain reaches neither the member nor an
+archived chat. Archiving leaves subagent sessions unarchived, so counting them
+would keep every worktree whose lane ran a subagent. A listing
+failure stops the removal.
 
 A failed step stops cleanup for that member only and leaves its worktree in
 place; the result reports it. The project root is never removed. Snapshot refs
@@ -199,3 +242,10 @@ Old titles ending in `/2` or `/fusion` are inherently ambiguous. Preserve their
 previous suffix interpretation; do not write guessed membership back to them.
 Legacy names can still collide or lose recognition after renaming. Only new
 ID-bound records provide exact membership.
+
+## Invariants
+
+- Fusion reads prompt overrides before creating worktrees so a failed read leaves no checkout behind. Each fusion has its own branch, and detaching also clears a legacy lane title so it cannot rejoin through title parsing.
+- Lane prompt lookup walks beyond a fixed oldest page because plumbing records can fill it without a user message. Summary caches use runtime, session and latest idle time, and request identity rejects stale reads while busy lanes retain previous results.
+- Lane creation never cleans up through a switched runtime, leaving an unbound marker ineligible. Membership serialization omits undefined optional values so the record remains plain JSON.
+- The launcher ID is page-local and tolerates insecure contexts because module initialization must not fail when `randomUUID` is absent. Legacy title parsing caches include project scope because title-only membership depends on it.

@@ -4,6 +4,8 @@
 
 User themes are JSON files in `~/.config/openchamber/themes/`, loaded without a rebuild; the format is in `docs/CUSTOM_THEMES.md`.
 
+A theme is values only: colors, `corners`, `background`, `parts`, `states` and `fontFiles`. Never add CSS, selectors or anything that names the markup to the format; it has to survive a renderer without CSS. A look themes cannot reach yet becomes a new part option, added in one change to `definition.ts` (schema), `themeLook.ts` (how the app draws it), `docs/CUSTOM_THEMES.md`, the `/new-theme` skill (`packages/web/server/lib/appearance/authoring/theme-skill.txt`) and the Themes page in `packages/docs`, in every locale.
+
 ## Built-in Themes (Development)
 
 ### 1. Create JSON Files
@@ -39,7 +41,7 @@ Run `bun run build`; the JSON is imported at build time.
 ### Judging a palette
 
 - Status colours keep their everyday meaning in light and dark variants: success green, info blue, error red, warning amber. Tune the shade to its background, not the hue family.
-- Contrast numbers only point at candidates; the verdict comes from the real UI: body text, bold chat text and borders on the canvas, the sidebar and elevated surfaces. Dark built-ins share one band: body text about 13.3 to 13.6:1 and secondary text about 6:1, reached by raising OKLab lightness only so hue holds. Too low reads dim on external monitors; too high reads harsh. Catppuccin stays on its official palette.
+- Contrast numbers only point at candidates; the verdict comes from the real UI: body text, bold chat text and borders on the canvas, the sidebar and elevated surfaces. Built-ins share one target: body text about 15.4:1 in dark and 13:1 in light, secondary text about 6:1, reached by moving OKLab lightness only so hue holds. Bold uses the body color, so leave `markdown.bold` out. Catppuccin stays on its official palette.
 
 ## Authoring Tools
 

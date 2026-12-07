@@ -43,18 +43,20 @@ try {
     () => validateLocalPath('   '),
     'Path is required',
   );
-  const inaccessiblePath = path.join(tempRoot, 'inaccessible');
-  await fs.mkdir(inaccessiblePath, { mode: 0o700 });
-  await fs.chmod(inaccessiblePath, 0o000);
-  let inaccessibleMessage = '';
-  try {
-    inaccessibleMessage = await expectRejects(
-      'inaccessible path',
-      () => validateLocalPath(inaccessiblePath),
-      'is not accessible',
-    );
-  } finally {
-    await fs.chmod(inaccessiblePath, 0o700).catch(() => {});
+  let inaccessibleMessage = null;
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const inaccessiblePath = path.join(tempRoot, 'inaccessible');
+    await fs.mkdir(inaccessiblePath, { mode: 0o700 });
+    await fs.chmod(inaccessiblePath, 0o000);
+    try {
+      inaccessibleMessage = await expectRejects(
+        'inaccessible path',
+        () => validateLocalPath(inaccessiblePath),
+        'is not accessible',
+      );
+    } finally {
+      await fs.chmod(inaccessiblePath, 0o700).catch(() => {});
+    }
   }
 
   const unsupported = unsupportedAppSpecificOpenError('projects', 'linux');

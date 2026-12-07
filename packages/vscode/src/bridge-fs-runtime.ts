@@ -2,7 +2,11 @@ import * as vscode from 'vscode';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
+import { z } from 'zod';
 import type { BridgeResponse } from './bridge';
+import { removeRevertedFolders, revertedFoldersBodySchema } from '../../web/server/lib/fs/reverted-folders.js';
+
+const revertedFoldersPayloadSchema = revertedFoldersBodySchema.extend({ directory: z.string().trim().min(1) });
 
 type BridgeMessageInput = {
   id: string;
@@ -44,7 +48,6 @@ const createGitCheckIgnoreTimeoutMs = () => {
 
 const GIT_CHECK_IGNORE_TIMEOUT_MS = createGitCheckIgnoreTimeoutMs();
 
-// Running walks by bridge request id: a webview that moved on stops its own.
 const searchAbortControllers = new Map<string, AbortController>();
 
 type FsDeps = {
@@ -403,6 +406,20 @@ export async function handleFsBridgeMessage(
       await vscode.workspace.fs.writeFile(saveUri, Buffer.from(content, 'utf8'));
 
       return { id, type, success: true, data: { saved: true, path: saveUri.fsPath || saveUri.toString() } };
+    }
+
+    case 'api:fs:reverted-folders:remove': {
+      const input = revertedFoldersPayloadSchema.safeParse(payload);
+      if (!input.success) {
+        return { id, type, success: false, error: 'directory, files and since are required' };
+      }
+      const { directory, ...folders } = input.data;
+      const canonical = await fs.promises.realpath(directory).catch(() => null);
+      if (!canonical) {
+        return { id, type, success: false, error: 'Directory not found' };
+      }
+      const removed = await removeRevertedFolders({ directory: canonical, ...folders }, { fsPromises: fs.promises, path });
+      return { id, type, success: true, data: { removed } };
     }
 
     case 'api:fs:reveal': {

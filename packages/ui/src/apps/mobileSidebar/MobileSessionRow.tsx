@@ -11,7 +11,8 @@ import { guestSessionActions, type GuestActionEntry } from '@/lib/guests/actions
 import { runGuestSessionAction } from '@/lib/guests/session-action';
 import { useSessionMessageRecordsForExport } from '@/sync/use-sync';
 import { useSessionAiRenameAction } from '@/components/session/useSessionAiRenameAction';
-import { resolveTooltipBranchLabel } from '@/components/session/sidebar/sessions/sessionNodeItemUtils';
+import { resolveTooltipBranchLabel, selectBlockingBadgeSessions } from '@/components/session/sidebar/sessions/sessionNodeItemUtils';
+import { useShowsOpenHiddenSession } from '@/components/session/sidebar/sessions/useShowsOpenHiddenSession';
 import { TimelineProjectName } from '@/components/session/sidebar/sessions/SessionTimelineRowBody';
 import { useZoneProjectNames } from '@/components/session/sidebar/sessions/useZoneProjectNames';
 import { useSessionRefLines } from '@/components/session/sidebar/sessions/useSessionRefLines';
@@ -20,29 +21,41 @@ import { normalizePath } from '@/lib/pathNormalization';
 import { MobileGuestMarks } from './MobileGuestMarks';
 import { refTintStyle } from '@/lib/source-control/prVisualState';
 import { isMultiLineTimelineContext, isPinnedZoneRowKey, sessionExpansionKey, type SessionSidebarRow } from '@/components/session/sidebar/sessionSidebarRowModel';
-import type { SessionNode } from '@/components/session/sidebar/types';
 import { isChatDirectoryPath } from '@/lib/chatDirectories';
 import { useI18n } from '@/lib/i18n';
+import { TrackBlockedByPinItem } from '@/components/session/sidebar/sessions/TrackBlockedByPinItem';
 import { isSessionPinned } from '@/lib/sessionPins';
 import { isDoneSuggested } from '@/lib/sessionWorkMetadata';
+import { isOperatorChildSession } from '@/lib/sessionOperatorChild';
+import { getLeadAvatar } from '@/lib/sessionLead';
+import { LeadAvatarIcon } from '@/components/session/LeadAvatarIcon';
+import { openLeadAppearance } from '@/components/session/leadAppearanceRequest';
+import type { Session } from '@/lib/opencode/model';
+import { handSessionToLead, setSessionLead } from '@/sync/session-lead';
+import { useProjectLeads } from '@/components/session/sidebar/sessions/useProjectLeads';
+import { takeOverSession } from '@/sync/session-take-over';
 import { getSessionGoal } from '@/lib/sessionGoalMetadata';
 import { collectSessionWorkInWork } from '@/components/session/sidebar/works/sidebarWorks';
 import { cn } from '@/lib/utils';
 import { useProjectsStore } from '@/stores/useProjectsStore';
+import { useGlobalSessionsStore } from '@/stores/useGlobalSessionsStore';
+import { useSessionDisplayStore } from '@/stores/useSessionDisplayStore';
 import { useSessionPinnedStore } from '@/stores/useSessionPinnedStore';
-import { useUIStore } from '@/stores/useUIStore';
+import { isChatCoveredByPage, useUIStore } from '@/stores/useUIStore';
 import { useSessionTurnActivity } from '@/sync/global-session-status';
+import { findBlockingRequestTarget, openBlockingRequestTarget } from '@/sync/sync-context';
+import type { BlockingRequestKind } from '@/sync/session-request-hooks';
 import { useHasSessionTurnDuration } from '@/sync/session-turn-duration';
 import { useSessionUIStore } from '@/sync/session-ui-store';
 import { useSessionMarkedUnread, useSessionUnread } from '@/sync/session-unread';
 import { getSessionDirectory } from '../mobileSessionFields';
 import { MobileProjectIcon } from '../MobileProjectIcon';
 import { MobileSessionRenameForm } from '../MobileSessionRenameForm';
-import { MobileSessionGoalGlyph, MobileSessionPendingBadges } from '../MobileSessionStateBadges';
+import { MobileSessionGoalGlyph, MobileSessionPendingBadgeButtons, MobileSessionPendingBadges } from '../MobileSessionStateBadges';
 import { MobileSessionRowActions, MobileSwipeActionsRow, ROW_ACTION_SLOT_WIDTH, ROW_ACTIONS_WIDTH } from '../MobileSessionSwipe';
 import { mobileSessionTitleClass } from '../mobileSessionTitle';
 import { usePendingRequests } from '../usePendingRequests';
-import { renameMobileSession, runMobileSubtreeAction, selectMobileSession, toggleMobileSessionPin, toggleMobileSessionWork } from './mobileSessionActions';
+import { openMobileSession, renameMobileSession, runMobileSubtreeAction, selectMobileSession, toggleMobileSessionPin, toggleMobileSessionWork } from './mobileSessionActions';
 import type { MobileTreeGeometry } from './mobileSidebarGeometry';
 import { useMobileRowSwipe, useMobileSidebarActions, useMobileSidebarRowsStore } from './mobileSidebarState';
 import { MobileRowMenu } from './MobileRowMenu';
@@ -50,15 +63,21 @@ import { MOBILE_ACTIVE_ROW_CLASS, MobileRowChevron, MobileSlotChevron, MobileTwo
 
 type SessionRowModel = Extract<SessionSidebarRow, { kind: 'session' }>;
 
-const collectDescendantIds = (node: SessionNode): string[] => node.children.flatMap((child) => [child.session.id, ...collectDescendantIds(child)]);
 
-/**
- * A session in the phone's list: the desktop row's content for a thumb. One
- * line is a tree row, its subsession chevron in the slot left of the title
- * and its live state on the right before the time. Two lines put the
- * branch on the second, with the chevron as its first icon. Swiping reveals
- * archive, pin, Track or Done, delete, rename and Copy ID.
- */
+const HandToLeadItems: React.FC<{ session: Session; projectId: string | null }> = ({ session, projectId }) => {
+  const { t } = useI18n();
+  const leads = useProjectLeads(projectId, session.id);
+  return leads.map((lead) => {
+    const avatar = getLeadAvatar(lead);
+    return (
+      <ContextMenuItem key={lead.id} onClick={() => { void handSessionToLead(session.id, lead.id).catch(() => toast.error(t('sessions.sidebar.session.handToLead.failed'))); }}>
+        {avatar ? <LeadAvatarIcon sessionId={lead.id} avatar={avatar} className="me-1 size-4" /> : null}
+        <span className="min-w-0 max-w-[15rem] truncate">{t('sessions.sidebar.session.menu.handToNamedLead', { title: lead.title || t('sessions.sidebar.session.untitled') })}</span>
+      </ContextMenuItem>
+    );
+  });
+};
+
 export const MobileSessionRow: React.FC<{
   row: SessionRowModel;
   geometry: MobileTreeGeometry;
@@ -73,9 +92,8 @@ export const MobileSessionRow: React.FC<{
   const title = session.title?.trim() || t('mobile.sessions.untitled');
   const aiRename = useSessionAiRenameAction(session.id, session.directory, revealed || renaming);
   const isCurrent = useSessionUIStore((state) => state.currentSessionId === session.id);
-  // A run's overview covers the session, and then the run's row is the selected one.
-  const runOverviewOpen = useUIStore((state) => state.runOverviewKey !== null);
-  const active = isCurrent && !runOverviewOpen;
+  const chatCovered = useUIStore(isChatCoveredByPage);
+  const active = isCurrent && !chatCovered;
   const isUnread = useSessionUnread(session.id);
   const markedUnread = useSessionMarkedUnread(session.id);
   const turnActivity = useSessionTurnActivity(session.id);
@@ -83,31 +101,27 @@ export const MobileSessionRow: React.FC<{
   const showUnread = !isStreaming && isUnread && (!active || markedUnread);
   const hasActivityDuration = useHasSessionTurnDuration(session.id, isStreaming);
   const showActivityDuration = (isStreaming || showUnread) && hasActivityDuration;
-  const hasChildren = node.children.length > 0;
+  const hasChildren = row.expanded !== undefined;
   const expanded = row.expanded === true;
-  // A folded row stands for its subsessions too: their waiting requests count here.
-  const familyIds = React.useMemo(
-    () => (hasChildren && !expanded ? [session.id, ...collectDescendantIds(node)] : [session.id]),
-    [expanded, hasChildren, node, session.id],
-  );
-  const pendingRequests = usePendingRequests(familyIds);
+  const showSubagentSessions = useSessionDisplayStore((state) => state.showSubagentSessions);
+  const badgeDirectory = directory || normalizePath(row.groupDirectory);
+  const pendingRequests = usePendingRequests(node, expanded, showSubagentSessions, badgeDirectory);
+  const showsOpenHiddenSession = useShowsOpenHiddenSession(node, expanded, showSubagentSessions, chatCovered);
+  const highlighted = active || showsOpenHiddenSession;
   const topLevel = !session.parentID;
   const sessionWorkEnabled = useUIStore((state) => state.sessionWorkEnabled);
-  // Only a work's own row tracks it, for every session of it: what nests in
-  // a work is tracked and finished with it.
   const pinned = useSessionPinnedStore((state) => isSessionPinned(state.ids, directory || null, session.id));
-  // A pinned session is never in work, so it offers no Track or Done.
-  const ownsWork = sessionWorkEnabled && row.ownsWork && topLevel && !isChatDirectoryPath(directory) && !pinned;
+  const pinnedInWork = useSessionDisplayStore((state) => state.pinnedInWork);
+  const ownsTrackableWork = sessionWorkEnabled && row.ownsWork && topLevel && !isChatDirectoryPath(directory);
+  const pinBlocksWork = ownsTrackableWork && pinned && !pinnedInWork;
+  const ownsWork = ownsTrackableWork && !pinBlocksWork;
   const sessionsInWork = React.useMemo(() => (ownsWork ? collectSessionWorkInWork(node) : []), [node, ownsWork]);
   const work = ownsWork
     ? { inWork: sessionsInWork.length > 0, onToggle: () => { void toggleMobileSessionWork(session, sessionsInWork, t); } }
     : undefined;
   const pin = topLevel && directory ? { pinned, onToggle: () => toggleMobileSessionPin(session, pinned, t) } : undefined;
-  // The Pinned section's header already says its rows are pinned.
   const inPinnedZone = isPinnedZoneRowKey(row.key);
   const showDoneHint = Boolean(work?.inWork) && !isStreaming && isDoneSuggested(session);
-  // Two lines in a zone with Detailed rows on ('timeline-mixed'), and under a
-  // project for the works there (`detailed`); what nests inside stays one line.
   const detailed = row.detailed === true || isMultiLineTimelineContext(row.renderContext);
   const project = useProjectsStore(React.useCallback(
     (state) => (detailed && row.renderContext === 'timeline-mixed' && row.projectId ? state.projects.find((entry) => entry.id === row.projectId) ?? null : null),
@@ -115,8 +129,6 @@ export const MobileSessionRow: React.FC<{
   ));
   const projectNamed = useZoneProjectNames();
   const branch = resolveTooltipBranchLabel(row.secondaryMeta, node.worktree?.branch ?? null);
-  // The PRs and issues linked to the session, as the desktop row shows them:
-  // the one that needs attention first, in its state's colour.
   const { refLines } = useSessionRefLines(session, node.worktree, false);
   const primaryRef = refLines[0] ?? null;
   const moreRefCount = Math.max(0, refLines.length - 1);
@@ -132,7 +144,6 @@ export const MobileSessionRow: React.FC<{
     </span>
   ) : null);
   const inSpace = row.secondaryMeta?.inSpace === true;
-  // Extensions' marks, keyed as the desktop row keys them.
   const projectRoot = useProjectsStore(React.useCallback(
     (state) => (row.projectId ? state.projects.find((entry) => entry.id === row.projectId)?.path ?? null : null),
     [row.projectId],
@@ -154,7 +165,6 @@ export const MobileSessionRow: React.FC<{
 
   const setRevealed = (next: boolean) => useMobileSidebarRowsStore.getState().setRevealed(row.key, next);
   const select = () => {
-    // A tap while the actions are out only puts them away.
     if (revealed) {
       setRevealed(false);
       return;
@@ -162,8 +172,7 @@ export const MobileSessionRow: React.FC<{
     selectMobileSession(session, row.projectId, actions.close);
   };
   const stopRename = () => useMobileSidebarRowsStore.getState().stopRename();
-  // Extensions' session actions, after the row's own, as the desktop menu lists them.
-  const guestActions = guestSessionActions(useGuestActions());
+  const guestActions = guestSessionActions(useGuestActions([directory, projectRoot]));
   const loadRecords = useSessionMessageRecordsForExport();
   const runGuestAction = (entry: GuestActionEntry) => {
     void runGuestSessionAction({
@@ -176,25 +185,41 @@ export const MobileSessionRow: React.FC<{
       onLoadFailed: () => toast.error(t('sessions.sidebar.session.export.failedLoadHistory')),
     });
   };
-  // As on the desktop, a request waiting on the user stands for the turn:
-  // the running mark and its timer step aside for the warning badge.
   const waitingOnUser = pendingRequests.hasPermission || pendingRequests.hasForm;
+  const openPendingRequest = (kind: BlockingRequestKind) => {
+    if (revealed) {
+      setRevealed(false);
+      return;
+    }
+    const target = findBlockingRequestTarget(selectBlockingBadgeSessions(node, expanded, badgeDirectory, showSubagentSessions), kind);
+    if (target) openBlockingRequestTarget(target, (sessionId, targetDirectory) => openMobileSession(sessionId, targetDirectory, row.projectId, actions.close));
+  };
+  const pendingBadgeButtons = waitingOnUser && !renaming
+    ? <MobileSessionPendingBadgeButtons {...pendingRequests} onOpen={openPendingRequest} />
+    : null;
+  const liveOutcome = useGlobalSessionsStore(React.useCallback(
+    (state) => state.entityById.get(session.id)?.outcome ?? session.outcome,
+    [session.id, session.outcome],
+  ));
+  const isFailed = !aiRename.pending && !isStreaming && liveOutcome === 'failed';
   const liveState = aiRename.pending
     ? <Icon name="loader-4" className="size-3 shrink-0 animate-spin text-status-info" aria-label={t('sessions.aiRename.generating')} />
-    : (isStreaming || showUnread) && !waitingOnUser ? <SessionActivityIndicator state={turnActivity ?? 'unread'} /> : null;
-  // No date, as on the desktop: the list is ordered by recency. A turn's
-  // duration shows while it runs and until it is read.
+    : (isStreaming || isFailed || showUnread) && !waitingOnUser ? <SessionActivityIndicator state={turnActivity ?? (isFailed ? 'failed' : 'unread')} /> : null;
   const timeSlot = showActivityDuration && !waitingOnUser
     ? <SessionActivityDuration sessionId={session.id} running={isStreaming} className="shrink-0 typography-micro" />
     : null;
   const pinMarker = pinned && !inPinnedZone
     ? <Icon name="pushpin" className="size-3 shrink-0 text-muted-foreground" aria-label={t('sessions.sidebar.session.status.pinned')} />
     : null;
+  const leadAvatar = getLeadAvatar(session);
+  const leadMarker = leadAvatar
+    ? <LeadAvatarIcon sessionId={session.id} avatar={leadAvatar} className="-me-1 size-3 shrink-0" role="img" aria-hidden={false} aria-label={t('sessions.sidebar.session.leadMark')} />
+    : null;
   const doneHint = showDoneHint
     ? <Icon name="check" className="size-3.5 shrink-0 text-muted-foreground" aria-label={t('sessions.sidebar.session.work.doneSuggested')} />
     : null;
   const titleText = (
-    <span dir="auto" className={cn('block min-w-0 flex-1 truncate oc-ui-start-align typography-ui-label', mobileSessionTitleClass({ active, repeat: row.repeat, unread: showUnread, running: isStreaming, pending: pendingRequests }))}>
+    <span dir="auto" className={cn('block min-w-0 flex-1 truncate oc-ui-start-align typography-ui-label', mobileSessionTitleClass({ active: highlighted, repeat: row.repeat, unread: showUnread, running: isStreaming, pending: pendingRequests }))}>
       {title}
     </span>
   );
@@ -218,7 +243,6 @@ export const MobileSessionRow: React.FC<{
       <MobileProjectIcon project={project} size="xs" />
       {projectNamed ? <TimelineProjectName project={project} separated={false} /> : null}
     </> : null;
-    // A mark never opens a second line: with nothing else there it rides in the first.
     const hasSecondLine = Boolean(project || branch || getSessionGoal(session) || primaryRef || waitingOnUser);
     content = (
       <MobileTwoLineLayout
@@ -228,10 +252,11 @@ export const MobileSessionRow: React.FC<{
         firstLine={renaming
           ? renameForm(0, 'h-[1lh] pe-0 typography-ui-label [&_button]:size-6 [&_button>svg]:size-3.5')
           : <>
+            {leadMarker}
             {titleText}
+            {doneHint}
             {hasSecondLine ? null : marks}
             {pinMarker}
-            {doneHint}
             {liveState}
             {timeSlot}
           </>}
@@ -247,14 +272,15 @@ export const MobileSessionRow: React.FC<{
             <MobileSessionGoalGlyph session={session} />
             {refMark(true)}
             {marks}
-            <MobileSessionPendingBadges {...pendingRequests} />
+            {pendingBadgeButtons
+              ? <span aria-hidden="true" className="invisible flex shrink-0 items-center gap-1.5"><MobileSessionPendingBadges {...pendingRequests} /></span>
+              : <MobileSessionPendingBadges {...pendingRequests} />}
           </span>
         </> : null}
+        secondLineEnd={pendingBadgeButtons}
       />
     );
   } else {
-    // The slot holds the subsession chevron only; the live state sits on the
-    // right before the time, as on every row.
     content = <>
       {toggle ? (
         <MobileSlotChevron slotLeft={geometry.slotLeft(depth)}>
@@ -264,28 +290,26 @@ export const MobileSessionRow: React.FC<{
       {renaming ? renameForm(geometry.textLeft(depth)) : (
         <button
           type="button"
-          className="flex h-9 min-w-0 flex-1 items-center gap-2.5 pe-3.5 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className={cn('flex h-9 min-w-0 flex-1 items-center gap-2.5 text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring', pendingBadgeButtons ? 'pe-2.5' : 'pe-3.5')}
           style={{ paddingInlineStart: geometry.textLeft(depth), touchAction: 'manipulation' }}
           onClick={select}
         >
-          {/* The desktop row's order: the goal, the PR, the extensions'
-              marks and the requests waiting on the user, then the pin, the
-              done hint, the live state and its time. */}
+          {leadMarker}
           {titleText}
+          {doneHint}
           <MobileSessionGoalGlyph session={session} />
           {refMark(false)}
           {marks}
-          <MobileSessionPendingBadges {...pendingRequests} />
+          {pendingBadgeButtons ? null : <MobileSessionPendingBadges {...pendingRequests} />}
           {pinMarker}
-          {doneHint}
           {liveState}
           {timeSlot}
         </button>
       )}
+      {pendingBadgeButtons ? <span className="flex h-9 shrink-0 items-center gap-2.5 pe-3.5">{pendingBadgeButtons}</span> : null}
     </>;
   }
 
-  // The long press menu: what the swipe has no room for, then its own actions.
   const menu = (
     <>
       <SessionReadMenuItem sessionId={session.id} Item={ContextMenuItem} showShortcut={false} />
@@ -303,6 +327,25 @@ export const MobileSessionRow: React.FC<{
         <ContextMenuItem onClick={work.onToggle}>
           <Icon name={work.inWork ? 'check' : 'eye'} className="me-1 size-4" />
           {work.inWork ? t('sessions.sidebar.session.work.markDone') : t('sessions.sidebar.session.work.track')}
+        </ContextMenuItem>
+      ) : pinBlocksWork ? <TrackBlockedByPinItem Item={ContextMenuItem} touch /> : null}
+      {topLevel && !isOperatorChildSession(session) ? (
+        <ContextMenuItem onClick={() => { void setSessionLead(session.id, directory || null, !leadAvatar).catch(() => toast.error(t('sessions.sidebar.session.lead.failed'))); }}>
+          <Icon name="lead" className="me-1 size-4" />
+          {leadAvatar ? t('sessions.sidebar.session.menu.stopLead') : t('sessions.sidebar.session.menu.makeLead')}
+        </ContextMenuItem>
+      ) : null}
+      {topLevel && !isOperatorChildSession(session) && leadAvatar ? (
+        <ContextMenuItem onClick={() => openLeadAppearance(session, null)}>
+          <LeadAvatarIcon sessionId={session.id} avatar={leadAvatar} className="me-1 size-4" />
+          {t('sessions.sidebar.session.menu.leadAppearance')}
+        </ContextMenuItem>
+      ) : null}
+      {topLevel && !isOperatorChildSession(session) && !leadAvatar ? <HandToLeadItems session={session} projectId={row.projectId ?? null} /> : null}
+      {isOperatorChildSession(session) ? (
+        <ContextMenuItem onClick={() => { void takeOverSession(session.id, directory || null).catch(() => toast.error(t('sessions.sidebar.session.takeOver.failed'))); }}>
+          <Icon name="user" className="me-1 size-4" />
+          {t('sessions.sidebar.session.menu.takeOver')}
         </ContextMenuItem>
       ) : null}
       <ContextMenuItem onClick={() => { void runMobileSubtreeAction('archive', session, t); }}>
@@ -325,10 +368,10 @@ export const MobileSessionRow: React.FC<{
       actionsWidth={ROW_ACTIONS_WIDTH + (work ? ROW_ACTION_SLOT_WIDTH : 0) + (pin ? ROW_ACTION_SLOT_WIDTH : 0)}
       revealed={revealed}
       onRevealedChange={setRevealed}
-      dataActiveSession={active}
-      // A repeat of the open session (Pinned or In work above its project)
-      // takes no fill, as on the desktop: its full-strength title marks it.
-      contentClassName={cn('relative flex w-full items-center bg-background transition-colors', active && !row.repeat && MOBILE_ACTIVE_ROW_CLASS)}
+      dataActiveSession={highlighted}
+      sessionId={session.id}
+      sessionActivity={waitingOnUser ? 'waiting' : isStreaming ? 'busy' : isFailed ? 'failed' : 'idle'}
+      contentClassName={cn('relative flex w-full items-center bg-background transition-colors', highlighted && !row.repeat && MOBILE_ACTIVE_ROW_CLASS)}
       actions={(
         <MobileSessionRowActions
           sessionId={session.id}

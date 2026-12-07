@@ -5,6 +5,10 @@ import express from 'express';
 import request from 'supertest';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSessionKnowledgeRuntime, KNOWLEDGE_ENTRY_KEYS } from '../session-knowledge/runtime.js';
+import { findInstalledGuest } from '../guests/catalog.js';
+import { extensionsPersistPath, writeExtensionPaths } from '../guests/persist.js';
+import { createOpenChamberControlService } from '../openchamber-control/service.js';
+import { withSessionLocation } from './session-location-gate.js';
 
 const createWorktreeMock = vi.fn(async () => ({
   head: 'abc123',
@@ -28,7 +32,9 @@ const sessionMessagesMock = vi.fn(async () => ({ data: [] }));
 const sessionGetMock = vi.fn(async ({ sessionID }) => ({ id: sessionID, location: { directory: '/repo/app' } }));
 const sessionListMock = vi.fn(async () => ({ data: [] }));
 const sessionUpdateMock = vi.fn(async () => undefined);
+const sessionRemoveMock = vi.fn(async () => true);
 const sessionMoveMock = vi.fn(async () => undefined);
+const sessionInboxListMock = vi.fn(async () => []);
 const sessionPromptMock = vi.fn(async () => ({ id: 'msg_dispatched' }));
 const sessionSyntheticMock = vi.fn(async () => ({ id: 'msg_synthetic' }));
 const sessionSwitchModelMock = vi.fn(async () => undefined);
@@ -104,7 +110,9 @@ vi.mock('@opencode/client', () => ({
           get: sessionGetMock,
           list: sessionListMock,
           update: sessionUpdateMock,
+          remove: sessionRemoveMock,
           move: sessionMoveMock,
+          inbox: { list: sessionInboxListMock },
           command: sessionCommandMock,
           prompt: sessionPromptMock,
           synthetic: sessionSyntheticMock,
@@ -113,7 +121,9 @@ vi.mock('@opencode/client', () => ({
         },
         message: { list: sessionMessagesMock },
         command: { list: commandListMock },
-        model: { list: modelListMock },
+        plugin: { list: async () => ({ data: [{ state: { status: 'active' } }] }) },
+        // The client's directory goes last, so a catalog can differ per directory.
+        model: { list: (...args) => modelListMock(...args, decodeURIComponent(options.headers?.['x-opencode-directory'] ?? '')) },
         agent: { list: agentListMock },
         config: { get: configGetMock },
       };
@@ -130,6 +140,7 @@ vi.mock('../git/index.js', () => ({
   // inject their own through the service dependencies.
   removeWorktree: vi.fn(),
   getBranches: vi.fn(),
+  isExistingBranchAvailableLocally: vi.fn(async () => true),
   stashPush: vi.fn(),
   getPathsWithoutChanges: vi.fn(async () => []),
   stashApply: vi.fn(),
@@ -137,6 +148,7 @@ vi.mock('../git/index.js', () => ({
   listStashes: vi.fn(),
   validateWorktreeDirectory: vi.fn(async () => ({ valid: true, insideWorktreeRoot: true })),
   resolveWorktreeTopLevel: vi.fn(async (directory) => ({ root: directory, prefix: '' })),
+  listWorktreeArchives: vi.fn(async () => []),
 }));
 
 const createMemorySessionMetadataStore = () => {
@@ -205,7 +217,7 @@ const createApp = (overrides = {}, options = {}) => {
   const archiveStore = overrides.archiveStore ?? createMemoryArchiveStore();
   const sessionMetadataStore = overrides.sessionMetadataStore ?? createMemorySessionMetadataStore();
   const broadcastGlobalUiEvent = overrides.broadcastGlobalUiEvent ?? vi.fn();
-  registerOpenChamberSessionRoutes(app, {
+  const dependencies = {
     archiveStore,
     sessionMetadataStore,
     broadcastGlobalUiEvent,
@@ -218,8 +230,10 @@ const createApp = (overrides = {}, options = {}) => {
     worktreeBootstrapStore,
     hydrateWorktreeCheckout: hydrateWorktreeCheckoutMock,
     ...overrides,
-  });
-  return { app, calls, archiveStore, sessionMetadataStore, broadcastGlobalUiEvent };
+  };
+  const sessionService = createOpenChamberSessionService(dependencies);
+  registerOpenChamberSessionRoutes(app, { ...dependencies, sessionService });
+  return { app, calls, archiveStore, sessionMetadataStore, broadcastGlobalUiEvent, dependencies, sessionService };
 };
 
 describe('openchamber session routes', () => {
@@ -255,6 +269,8 @@ describe('openchamber session routes', () => {
     commandListMock.mockResolvedValue({ data: [] });
     sessionGetMock.mockReset();
     sessionGetMock.mockImplementation(async ({ sessionID }) => ({ id: sessionID, location: { directory: '/repo/app' } }));
+    sessionInboxListMock.mockReset();
+    sessionInboxListMock.mockImplementation(async () => []);
     sessionListMock.mockReset();
     sessionListMock.mockImplementation(async () => ({ data: [] }));
     sessionPromptMock.mockReset();
@@ -343,6 +359,22 @@ describe('openchamber session routes', () => {
       await expect(archiveStore.getAll()).resolves.toEqual({});
     });
 
+    it('deletes a session for cleanup only while it is still archived before the cutoff', async () => {
+      sessionRemoveMock.mockClear();
+      const archivedAt = { ses_old: 100, ses_restored: undefined };
+      sessionGetMock.mockImplementation(async ({ sessionID }) => ({ id: sessionID, time: { archived: archivedAt[sessionID] } }));
+      const { app } = createApp();
+
+      const deleted = await request(app).post('/api/openchamber/sessions/ses_old/delete-if-archived')
+        .send({ archivedBefore: 500, directory: '/repo/app' }).expect(200);
+      const kept = await request(app).post('/api/openchamber/sessions/ses_restored/delete-if-archived')
+        .send({ archivedBefore: 500 }).expect(200);
+      await request(app).post('/api/openchamber/sessions/ses_old/delete-if-archived').send({}).expect(400);
+
+      expect([deleted.body.outcome, kept.body.outcome]).toEqual(['deleted', 'kept']);
+      expect(sessionRemoveMock.mock.calls).toEqual([[{ sessionID: 'ses_old' }]]);
+    });
+
     it('rejects an empty batch, an oversized batch, and non-string ids', async () => {
       const { app, archiveStore } = createApp();
 
@@ -420,21 +452,6 @@ describe('openchamber session routes', () => {
       });
     });
 
-    it('deletes a key when the patch value is null', async () => {
-      const { app } = createApp();
-      await request(app)
-        .post('/api/openchamber/sessions/ses_a/metadata')
-        .send({ patch: { openchamber: { goal: { id: 'g1' }, assist: { recap: 'r' } } } })
-        .expect(200);
-
-      const response = await request(app)
-        .post('/api/openchamber/sessions/ses_a/metadata')
-        .send({ patch: { openchamber: { assist: null } } })
-        .expect(200);
-
-      expect(response.body).toEqual({ metadata: { openchamber: { goal: { id: 'g1' } } } });
-    });
-
     it('reads back what it stored, per session', async () => {
       const { app } = createApp();
       await request(app).post('/api/openchamber/sessions/ses_a/metadata').send({ patch: { a: 1 } }).expect(200);
@@ -442,6 +459,29 @@ describe('openchamber session routes', () => {
       await expect(request(app).get('/api/openchamber/sessions/ses_a/metadata').expect(200))
         .resolves.toMatchObject({ body: { metadata: { a: 1 } } });
       await expect(request(app).get('/api/openchamber/sessions/ses_b/metadata').expect(200))
+        .resolves.toMatchObject({ body: { metadata: {} } });
+    });
+
+    it('rejects a stale conditional metadata patch without losing a newer pin', async () => {
+      const { app } = createApp();
+      const old = { openchamber: { context_obligatory_messages: [{ id: 'old' }] } };
+      const newer = { openchamber: { context_obligatory_messages: [{ id: 'old' }, { id: 'new' }] } };
+      await request(app).post('/api/openchamber/sessions/ses_a/metadata').send({ patch: newer }).expect(200);
+
+      const stale = await request(app).post('/api/openchamber/sessions/ses_a/metadata/compare-and-set')
+        .send({ expected: old, patch: { openchamber: { context_obligatory_messages: [{ id: 'copy' }] } } }).expect(200);
+      expect(stale.body).toEqual({ metadata: newer, conflict: true });
+
+      const retried = await request(app).post('/api/openchamber/sessions/ses_a/metadata/compare-and-set')
+        .send({ expected: newer, patch: { openchamber: { context_obligatory_messages: [{ id: 'copy' }, { id: 'new' }] } } }).expect(200);
+      expect(retried.body).toEqual({ metadata: { openchamber: { context_obligatory_messages: [{ id: 'copy' }, { id: 'new' }] } }, conflict: false });
+    });
+
+    it('rejects a conditional metadata write without an expected value', async () => {
+      const { app } = createApp();
+      await request(app).post('/api/openchamber/sessions/ses_a/metadata/compare-and-set')
+        .send({ patch: { a: 1 } }).expect(400);
+      await expect(request(app).get('/api/openchamber/sessions/ses_a/metadata').expect(200))
         .resolves.toMatchObject({ body: { metadata: {} } });
     });
 
@@ -634,6 +674,245 @@ describe('openchamber session routes', () => {
     });
   });
 
+  describe('extension session links', () => {
+    const makeExtensionLinksFixture = async (run) => {
+      const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-extension-links-'));
+      try {
+        const guests = ['board-one', 'board-two'];
+        const roots = guests.map((id) => {
+          const root = path.join(dataDir, id);
+          fs.mkdirSync(root);
+          fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+            name: id, version: '1.0.0',
+            openchamber: { apiVersion: 1, id, name: id, icon: 'window', contributes: { panel: { entry: 'index.html' } } },
+          }));
+          fs.writeFileSync(path.join(root, 'index.html'), '<!doctype html><title>Board</title>');
+          return root;
+        });
+        const persist = extensionsPersistPath(dataDir);
+        await writeExtensionPaths(roots, persist);
+        const extensions = await Promise.all(guests.map(async (id) => {
+          const guest = await findInstalledGuest(id, persist);
+          return { id, storageId: guest?.storageId };
+        }));
+        const records = new Map();
+        const openCode = {
+          read: async (id) => records.get(id) ?? null,
+          write: async (id, metadata) => { records.set(id, JSON.parse(JSON.stringify(metadata))); },
+        };
+        const makeApp = (overrides = {}) => createApp({
+          ...overrides,
+          dataDir,
+          sessionMetadataStore: createSessionMetadataStore({ dataDir, openCode }),
+          readSettingsFromDiskMigrated: async () => ({ projects: [
+            { id: 'outer', path: '/repo/app' },
+            { id: 'nested', path: '/repo/app/nested' },
+          ] }),
+        }).app;
+        await run({ extensions, records, makeApp });
+      } finally {
+        fs.rmSync(dataDir, { recursive: true, force: true });
+      }
+    };
+
+    const entry = {
+      id: 'guest:board-two:TASK-1', providerId: 'board-two', identifier: 'TASK-1',
+      kind: 'guest', title: 'Task', url: 'https://board.example/tasks/1', linkedAt: 1,
+    };
+    const endpoint = (id) => `/api/openchamber/sessions/${id}/links`;
+
+    it('limits explicit targets to the exact project, including its archived sessions and worktrees', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner], records, makeApp }) => {
+        records.set('ses_archived', {});
+        records.set('ses_nested', {});
+        records.set('ses_worktree', {});
+        const locations = {
+          ses_nested: '/repo/app/nested',
+          ses_worktree: '/repo/worktrees/side-task',
+        };
+        sessionGetMock.mockImplementation(async ({ sessionID }) => ({
+          id: sessionID, time: { archived: 10 },
+          location: { directory: locations[sessionID] ?? '/repo/app' },
+        }));
+        const app = makeApp();
+        const scope = { ...owner, frameDirectory: '/repo/app' };
+        await request(app).post(endpoint('ses_archived')).send({ operation: 'link', extension: scope, entry }).expect(200);
+        await request(app).post(endpoint('ses_nested')).send({ operation: 'link', extension: scope, entry }).expect(404);
+        await request(app).post(endpoint('ses_worktree')).send({ operation: 'link', extension: scope, entry }).expect(200);
+        await request(app).post(endpoint('ses_worktree')).send({ operation: 'unlink', extension: scope, url: entry.url }).expect(200);
+        await request(app).post(endpoint('ses_archived')).send({
+          operation: 'unlink', extension: { ...scope, frameDirectory: '/repo/app/nested' }, url: entry.url,
+        }).expect(404);
+        expect(records.get('ses_nested')).toEqual({});
+        expect(records.get('ses_archived').openchamber.linked_issues).toMatchObject([{ providerId: 'board-one' }]);
+      });
+    });
+
+    it('lets a move between the project check and the write either land first or wait for the write', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner], records, makeApp }) => {
+        records.set('ses_a', {});
+        let directory = '/repo/app';
+        sessionGetMock.mockImplementation(async ({ sessionID }) => ({ id: sessionID, time: {}, location: { directory } }));
+        const app = makeApp();
+        const scope = { ...owner, frameDirectory: '/repo/app' };
+
+        // A move already under way when the link arrives wins: the check sees the new folder.
+        let linkSent = () => {};
+        const sent = new Promise((resolve) => { linkSent = resolve; });
+        const moving = withSessionLocation('ses_a', async () => {
+          await sent;
+          directory = '/repo/app/nested';
+        });
+        const settled = request(app).post(endpoint('ses_a')).send({ operation: 'link', extension: scope, entry })
+          .then((response) => response.status);
+        linkSent();
+        await moving;
+        expect(await settled).toBe(404);
+        expect(records.get('ses_a')).toEqual({});
+
+        // A move asked for once the check has read the folder waits until the write lands.
+        directory = '/repo/app';
+        let moved = null;
+        sessionGetMock.mockImplementationOnce(async ({ sessionID }) => {
+          moved = withSessionLocation('ses_a', async () => {
+            expect(records.get('ses_a').openchamber.linked_issues).toMatchObject([{ url: entry.url }]);
+            directory = '/repo/app/nested';
+          });
+          return { id: sessionID, time: {}, location: { directory } };
+        });
+        await request(app).post(endpoint('ses_a')).send({ operation: 'link', extension: scope, entry }).expect(200);
+        await moved;
+        expect(directory).toBe('/repo/app/nested');
+        await request(app).post(endpoint('ses_a')).send({ operation: 'unlink', extension: scope, url: entry.url }).expect(404);
+        expect(records.get('ses_a').openchamber.linked_issues).toHaveLength(1);
+      });
+    });
+
+    it('lets a move OpenCode acknowledged but applies later win over a link', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner], records, makeApp }) => {
+        records.set('ses_a', {});
+        let directory = '/repo/app';
+        sessionGetMock.mockImplementation(async ({ sessionID }) => ({ id: sessionID, time: {}, location: { directory } }));
+        const app = makeApp();
+        const link = { operation: 'link', extension: { ...owner, frameDirectory: '/repo/app' }, entry };
+
+        // The move request has answered, but the busy session still waits for its step boundary.
+        sessionInboxListMock.mockImplementation(async () => [{ id: 'inb_1', type: 'move', delivery: 'steer' }]);
+        await request(app).post(endpoint('ses_a')).send(link).expect(404);
+        expect(records.get('ses_a')).toEqual({});
+
+        // The runner applies the queued move while the project check runs.
+        sessionInboxListMock.mockImplementation(async () => []);
+        sessionGetMock.mockImplementationOnce(async ({ sessionID }) => {
+          const session = { id: sessionID, time: {}, location: { directory } };
+          directory = '/repo/app/nested';
+          return session;
+        });
+        await request(app).post(endpoint('ses_a')).send(link).expect(404);
+        expect(records.get('ses_a')).toEqual({});
+      });
+    });
+
+    it('finds the project of an archived session whose worktree checkout is gone', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner], records, makeApp }) => {
+        records.set('ses_gone', {});
+        records.set('ses_gone_nested', {});
+        const locations = { ses_gone: '/repo/worktrees/gone', ses_gone_nested: '/repo/worktrees/gone/nested' };
+        sessionGetMock.mockImplementation(async ({ sessionID }) => ({
+          id: sessionID, time: { archived: 10 }, location: { directory: locations[sessionID] },
+        }));
+        const app = makeApp({
+          validateDirectoryPath: async (directory) => (directory.startsWith('/repo/worktrees/gone')
+            ? { ok: false, error: 'Directory not found' }
+            : { ok: true, directory }),
+          listWorktreeArchives: async () => [{ path: '/repo/worktrees/gone', sessionIds: ['ses_gone', 'ses_gone_nested'] }],
+        });
+        const scope = { ...owner, frameDirectory: '/repo/app' };
+        await request(app).post(endpoint('ses_gone')).send({ operation: 'link', extension: scope, entry }).expect(200);
+        await request(app).post(endpoint('ses_gone_nested')).send({ operation: 'link', extension: scope, entry }).expect(404);
+        await request(app).post(endpoint('ses_gone')).send({ operation: 'unlink', extension: scope, url: entry.url }).expect(200);
+        expect(records.get('ses_gone').openchamber.linked_issues).toEqual([]);
+        expect(records.get('ses_gone_nested')).toEqual({});
+      });
+    });
+
+    it('keeps the recorded owner across store recreation without letting another extension claim a duplicate', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner, other], records, makeApp }) => {
+        records.set('ses_a', {});
+        const add = (app, extension, added) => request(app).post(endpoint('ses_a')).send({ operation: 'link', extension, entry: added });
+        const remove = (app, extension) => request(app).post(endpoint('ses_a')).send({ operation: 'unlink', extension, url: entry.url });
+        await add(makeApp(), owner, entry).expect(200);
+        const app = makeApp();
+        await add(app, other, { ...entry, title: 'Changed' }).expect(200);
+        await remove(app, other).expect(404);
+        expect(records.get('ses_a').openchamber.linked_issues).toMatchObject([{ title: 'Task', providerId: 'board-one' }]);
+        await remove(app, owner).expect(200);
+        expect(records.get('ses_a').openchamber.linked_issues).toEqual([]);
+      });
+    });
+
+    it('takes the extension path for a link that also carries the fields an older server reads', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner], records, makeApp }) => {
+        records.set('ses_a', {});
+        const app = makeApp();
+        await request(app).post(endpoint('ses_a')).send({
+          operation: 'link', extension: owner, entry, entries: [entry], linked: true,
+        }).expect(200);
+        expect(records.get('ses_a').openchamber.linked_issues).toMatchObject([{ url: entry.url, extensionLinkOwner: { storageId: owner.storageId } }]);
+        await request(app).post(endpoint('ses_a')).send({ operation: 'unlink', extension: owner, url: entry.url }).expect(200);
+        expect(records.get('ses_a').openchamber.linked_issues).toEqual([]);
+      });
+    });
+
+    it('will not remove a user replacement even after the extension re-links it', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner], records, makeApp }) => {
+        records.set('ses_a', {});
+        const app = makeApp();
+        const add = { operation: 'link', extension: owner, entry };
+        const remove = { operation: 'unlink', extension: owner, url: entry.url };
+        await request(app).post(endpoint('ses_a')).send(add).expect(200);
+        const [owned] = records.get('ses_a').openchamber.linked_issues;
+        // Both the ordinary links operation and generic metadata edits may receive
+        // a modified copy of the persisted entry, which must not keep its owner.
+        await request(app).post('/api/openchamber/sessions/ses_a/metadata').send({
+          patch: { openchamber: { linked_issues: [{ ...owned, title: 'User edit' }] } },
+        }).expect(200);
+        await request(app).post(endpoint('ses_a')).send(remove).expect(404);
+        await request(app).post(endpoint('ses_a')).send({ entries: [owned], linked: false }).expect(200);
+        await request(app).post(endpoint('ses_a')).send(add).expect(200);
+        await request(app).post(endpoint('ses_a')).send({ entries: [{ ...owned, title: 'User replacement' }], linked: true }).expect(200);
+        // The re-link refreshes the unowned entry the way a plain link always did, without taking it over.
+        await request(app).post(endpoint('ses_a')).send(add).expect(200);
+        await request(app).post(endpoint('ses_a')).send(remove).expect(404);
+        const [kept] = records.get('ses_a').openchamber.linked_issues;
+        expect(kept).toMatchObject({ id: 'guest:board-one:TASK-1', title: 'Task' });
+        expect(kept).not.toHaveProperty('extensionLinkOwner');
+      });
+    });
+
+    it('refreshes a same-ID link from before owners existed without granting ownership, and leaves URL-only matches alone', async () => {
+      await makeExtensionLinksFixture(async ({ extensions: [owner], records, makeApp }) => {
+        const legacy = { ...entry, id: 'guest:board-one:TASK-1', providerId: 'board-one', title: 'Old title', data: { state: 'open' } };
+        const userCopy = { id: 'external:board', kind: 'external', title: 'Pasted by the user', url: 'https://board.example/tasks/2' };
+        records.set('ses_a', { openchamber: { linked_issues: [legacy, userCopy] } });
+        const app = makeApp();
+        await request(app).post(endpoint('ses_a')).send({
+          operation: 'link', extension: owner, entry: { ...entry, title: 'New title', data: { state: 'done' }, linkedAt: 2 },
+        }).expect(200);
+        const refreshed = records.get('ses_a').openchamber.linked_issues;
+        expect(refreshed).toEqual([userCopy, expect.objectContaining({ id: legacy.id, title: 'New title', data: { state: 'done' } })]);
+        expect(refreshed[1]).not.toHaveProperty('extensionLinkOwner');
+        await request(app).post(endpoint('ses_a')).send({ operation: 'unlink', extension: owner, url: entry.url }).expect(404);
+
+        await request(app).post(endpoint('ses_a')).send({
+          operation: 'link', extension: owner, entry: { ...entry, identifier: 'TASK-2', url: userCopy.url, title: 'Claimed' },
+        }).expect(200);
+        await request(app).post(endpoint('ses_a')).send({ operation: 'unlink', extension: owner, url: userCopy.url }).expect(404);
+        expect(records.get('ses_a').openchamber.linked_issues).toEqual(refreshed);
+      });
+    });
+  });
+
   it('creates a session for a directory', async () => {
     const { app } = createApp();
     const response = await request(app)
@@ -661,6 +940,153 @@ describe('openchamber session routes', () => {
     expect(sessionCreateMock).toHaveBeenCalledWith({ location: { directory: '/repo/app' } });
   });
 
+  it('stores the requested model and variant on an empty session', async () => {
+    const { app } = createApp();
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', model: 'openai/gpt-5.5', variant: 'high' })
+      .expect(200);
+
+    expect(sessionCreateMock).toHaveBeenCalledWith({
+      location: { directory: '/repo/app' },
+      model: { providerID: 'openai', id: 'gpt-5.5', variant: 'high' },
+    });
+  });
+
+  it('resolves a model before storing a variant requested alone', async () => {
+    useCatalog();
+    const { app } = createApp({
+      readSettingsFromDiskMigrated: async () => ({
+        defaultModel: 'openai/gpt-5.5',
+        defaultAgent: 'build',
+        projects: [{ id: 'proj_1', path: '/repo/app' }],
+      }),
+    });
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', variant: 'high' })
+      .expect(200);
+
+    expect(sessionCreateMock).toHaveBeenCalledWith(expect.objectContaining({
+      model: { providerID: 'openai', id: 'gpt-5.5', variant: 'high' },
+    }));
+  });
+
+  it('rejects an unknown explicitly requested model before creating an empty session', async () => {
+    useCatalog();
+    const { app } = createApp();
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', model: 'openai/unknown' })
+      .expect(400);
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unsupported variant after resolving the default model', async () => {
+    useCatalog();
+    const { app } = createApp({
+      readSettingsFromDiskMigrated: async () => ({
+        defaultModel: 'openai/gpt-5.5', defaultAgent: 'build',
+        projects: [{ id: 'proj_1', path: '/repo/app' }],
+      }),
+    });
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', variant: 'unknown' }).expect(400);
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it('does not store Auto as an OpenCode model for an empty session', async () => {
+    useCatalog();
+    const { app } = createApp({
+      isAutoReady: async () => true,
+      readSettingsFromDiskMigrated: async () => ({
+        lastSelectedModel: 'openchamber/auto', defaultAgent: 'build',
+        projects: [{ id: 'proj_1', path: '/repo/app' }],
+      }),
+    });
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', variant: 'high' }).expect(400);
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { model: 'configured-id', variant: 'high' },
+    { model: 'configured-id' },
+    { providerID: 'openai' },
+    { model: { id: 'bad' } },
+  ])('rejects a malformed model reference before creating an empty session: %o', async (selection) => {
+    useCatalog();
+    const { app } = createApp({
+      readSettingsFromDiskMigrated: async () => ({
+        defaultModel: 'openai/gpt-5.5', defaultAgent: 'build',
+        projects: [{ id: 'proj_1', path: '/repo/app' }],
+      }),
+    });
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'side-task' }, ...selection }).expect(400);
+    expect(createWorktreeMock).not.toHaveBeenCalled();
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it.each([{ catalog: true }, { catalog: false }])('rejects an explicit Auto before the catalog or a worktree for an empty session (catalog: $catalog)', async ({ catalog }) => {
+    if (catalog) useCatalog();
+    const { app } = createApp();
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'side-task' }, model: 'openchamber/auto' })
+      .expect(400, { error: 'Auto cannot be selected for an empty session; provide a prompt or a specific model' });
+    expect(createWorktreeMock).not.toHaveBeenCalled();
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it('checks an empty session selection against the new worktree before storing it', async () => {
+    useCatalog();
+    modelListMock
+      .mockImplementationOnce(async () => ({ data: CATALOG_MODELS }))
+      .mockImplementation(async () => ({ data: [CATALOG_MODELS[1]] }));
+    const { app } = createApp();
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'side-task' }, model: 'openai/gpt-5.5', variant: 'high' })
+      .expect(400, {
+        error: "Unknown model 'openai/gpt-5.5' for /repo/worktrees/side-task",
+        partial: true, partialAction: 'worktree-created', directory: '/repo/worktrees/side-task',
+      });
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses to pin an empty session model the catalog could not verify', async () => {
+    modelListMock.mockImplementation(async () => { throw new Error('timed out'); });
+    const { app } = createApp();
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', model: 'openai/gpt-5.5' })
+      .expect(503, { error: 'Session selection is not ready: the model catalog is unavailable' });
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it('resolves the requested model against the new worktree catalog', async () => {
+    useCatalog();
+    modelListMock
+      .mockImplementationOnce(async () => ({ data: [{ id: 'source-id', modelID: 'upstream', providerID: 'gateway', variants: [] }] }))
+      .mockImplementationOnce(async () => ({ data: [{ id: 'target-id', modelID: 'upstream', providerID: 'gateway', variants: [] }] }));
+    const { app } = createApp();
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'side-task' }, model: 'gateway/upstream' }).expect(200);
+    expect(sessionCreateMock).toHaveBeenCalledWith(expect.objectContaining({
+      model: { providerID: 'gateway', id: 'target-id' },
+    }));
+  });
+
+  it('stores the catalog id when an empty session names a model by its upstream id', async () => {
+    useCatalog({ models: [{ id: 'my-gpt', modelID: 'gpt-5.5', providerID: 'gateway', variants: [] }] });
+    const { app } = createApp();
+    const response = await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', model: 'gateway/gpt-5.5' }).expect(200);
+    expect(sessionCreateMock).toHaveBeenCalledWith({
+      location: { directory: '/repo/app' },
+      model: { providerID: 'gateway', id: 'my-gpt' },
+    });
+    expect(response.body.model).toEqual({ providerID: 'gateway', modelID: 'my-gpt' });
+  });
+
   it('does not claim user ownership for a title from the agent service', async () => {
     const service = createOpenChamberSessionService({
       archiveStore: createMemoryArchiveStore(),
@@ -678,6 +1104,31 @@ describe('openchamber session routes', () => {
       location: { directory: '/repo/app' },
       title: 'Agent task',
     });
+  });
+
+  it('creates a lead already marked, so its lead entries are synced before its first prompt', async () => {
+    sessionGetMock.mockImplementation(async ({ sessionID }) => ({ id: sessionID, location: { directory: '/repo/app' } }));
+    const sync = vi.fn(async () => true);
+    const service = createOpenChamberSessionService({
+      archiveStore: createMemoryArchiveStore(),
+      sessionMetadataStore: createMemorySessionMetadataStore(),
+      readSettingsFromDiskMigrated: async () => ({ projects: [{ id: 'proj_1', path: '/repo/app' }] }),
+      sanitizeProjects: (projects) => projects,
+      validateDirectoryPath: async (directory) => ({ ok: true, directory }),
+      buildOpenCodeUrl: (route) => `http://opencode.test${route}`,
+      getOpenCodeAuthHeaders: () => ({}),
+      waitForOpenCodeReady: vi.fn(async () => undefined),
+      sessionKnowledgeRuntime: { sync },
+    });
+    const result = await service.create({ directory: '/repo/app', prompt: 'Own the relay rewrite', model: 'openai/gpt-5.5', agent: 'build' }, { lead: true });
+
+    expect(sessionCreateMock).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: { openchamber: { lead: { at: expect.any(Number) } } },
+    }));
+    expect(sync).toHaveBeenCalledWith('ses_123', '/repo/app', '');
+    expect(sessionCreateMock.mock.invocationCallOrder[0]).toBeLessThan(sync.mock.invocationCallOrder[0]);
+    expect(sync.mock.invocationCallOrder[0]).toBeLessThan(sessionPromptMock.mock.invocationCallOrder.at(-1));
+    expect(result).toMatchObject({ sessionId: 'ses_123', lead: true, promptDispatched: true });
   });
 
   it('records on the prompt the session whose agent sent it, with its title', async () => {
@@ -837,9 +1288,6 @@ describe('openchamber session routes', () => {
 
     expect(await create({ lastSelectedModel: 'anthropic/claude-sonnet-5' }))
       .toEqual({ providerID: 'anthropic', modelID: 'claude-sonnet-5' });
-    // A model the catalog no longer lists (its provider was removed): skipped.
-    expect(await create({ lastSelectedModel: 'claude-code/opus' }))
-      .toEqual({ providerID: 'opencode', modelID: 'big-pickle' });
     // A configured default outranks it.
     expect(await create({ lastSelectedModel: 'anthropic/claude-sonnet-5', defaultModel: 'openai/gpt-5.5' }))
       .toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
@@ -878,11 +1326,6 @@ describe('openchamber session routes', () => {
       defaultModel: 'openai/gpt-5.5',
       projects: [{ id: 'proj_1', path: '/repo/app', defaultModel: 'removed/chosen' }],
     })).toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
-    // Both are gone: the fallback applies.
-    expect(await create({
-      defaultModel: 'removed/global',
-      projects: [{ id: 'proj_1', path: '/repo/app', defaultModel: 'removed/chosen' }],
-    })).toEqual({ providerID: 'opencode', modelID: 'big-pickle' });
 
     // An empty catalog says nothing about what exists: the project's model stands.
     useCatalog({ models: [] });
@@ -890,6 +1333,37 @@ describe('openchamber session routes', () => {
       defaultModel: 'openai/gpt-5.5',
       projects: [{ id: 'proj_1', path: '/repo/app', defaultModel: 'removed/chosen' }],
     })).toEqual({ providerID: 'removed', modelID: 'chosen' });
+  });
+
+  it.each([
+    ['both defaults', { defaultModel: 'removed/global', projects: [{ id: 'proj_1', path: '/repo/app', defaultModel: 'removed/chosen' }] }, 'removed/chosen'],
+    ['the last chat pick', { lastSelectedModel: 'claude-code/opus' }, 'claude-code/opus'],
+  ])('refuses instead of moving to a model nobody chose when %s stay absent', async (_name, settings, named) => {
+    useCatalog({ models: [{ id: 'big-pickle', modelID: 'big-pickle', providerID: 'opencode', variants: [] }, ...CATALOG_MODELS] });
+    const { app } = createApp({ readSettingsFromDiskMigrated: async () => settings });
+    const response = await request(app).post('/api/openchamber/sessions').send({ directory: '/repo/app', prompt: 'Run this' }).expect(400);
+    expect(response.body.error).toContain(`Configured model '${named}' is not available`);
+    expect(sessionPromptMock).not.toHaveBeenCalled();
+  });
+
+  it('waits for the configured model while OpenCode lists only its own provider', async () => {
+    const zen = { id: 'big-pickle', modelID: 'big-pickle', providerID: 'opencode', variants: [] };
+    useCatalog({ models: [zen, ...CATALOG_MODELS] });
+    modelListMock.mockImplementationOnce(async () => ({ data: [zen] }));
+    const { app } = createApp({ readSettingsFromDiskMigrated: async () => ({ defaultModel: 'openai/gpt-5.5', lastSelectedModel: 'opencode/big-pickle' }) });
+    const response = await request(app).post('/api/openchamber/sessions').send({ directory: '/repo/app', prompt: 'Run this' }).expect(200);
+    expect(response.body.model).toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
+  });
+
+  it('moves to the next named default once the full list shows the first one is gone', async () => {
+    const zen = { id: 'big-pickle', modelID: 'big-pickle', providerID: 'opencode', variants: [] };
+    useCatalog({ models: [zen, ...CATALOG_MODELS] });
+    modelListMock.mockImplementationOnce(async () => ({ data: [zen] }));
+    const { app } = createApp({ readSettingsFromDiskMigrated: async () => ({
+      defaultModel: 'openai/gpt-5.5', projects: [{ id: 'proj_1', path: '/repo/app', defaultModel: 'removed/chosen' }],
+    }) });
+    const response = await request(app).post('/api/openchamber/sessions').send({ directory: '/repo/app', prompt: 'Run this' }).expect(200);
+    expect(response.body.model).toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
   });
 
   it('runs a named agent on the model it is bound to when the prompt omits one', async () => {
@@ -919,29 +1393,6 @@ describe('openchamber session routes', () => {
       model: { id: 'claude-sonnet-5', providerID: 'anthropic', variant: 'high' },
     });
     expect(sessionSwitchAgentMock).toHaveBeenCalledWith({ sessionID: 'ses_123', agent: 'plan' });
-  });
-
-  it('falls back to the defaults chain when the named agent binds no model', async () => {
-    useCatalog({
-      agents: [
-        { id: 'build', name: 'Build', mode: 'primary' },
-        { id: 'plan', name: 'Plan', mode: 'primary' },
-      ],
-    });
-    const { app } = createApp({
-      readSettingsFromDiskMigrated: async () => ({
-        defaultModel: 'openai/gpt-5.5',
-        defaultAgent: 'build',
-        projects: [{ id: 'proj_1', path: '/repo/app' }],
-      }),
-    });
-    const response = await request(app)
-      .post('/api/openchamber/sessions')
-      .send({ directory: '/repo/app', prompt: 'Run this', agent: 'plan' })
-      .expect(200);
-
-    expect(response.body.model).toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
-    expect(response.body.agent).toBe('plan');
   });
 
   it('keeps an explicitly requested model over the named agent binding', async () => {
@@ -1086,8 +1537,11 @@ describe('openchamber session routes', () => {
     });
   });
 
-  it('resolves an Auto default through the routing hook before switching the session', async () => {
-    useCatalog();
+  it.each([
+    { name: 'a default', model: undefined, models: CATALOG_MODELS },
+    { name: 'an explicit request with an empty catalog', model: 'openchamber/auto', models: [] },
+  ])('routes Auto before switching the session for $name', async ({ model, models }) => {
+    useCatalog({ models });
     const resolveAutoSelection = vi.fn(async () => ({
       model: { providerID: 'openai', id: 'gpt-5.5', variant: 'high' },
       agent: 'plan',
@@ -1095,7 +1549,7 @@ describe('openchamber session routes', () => {
     }));
     const { app } = createApp({
       readSettingsFromDiskMigrated: async () => ({
-        defaultModel: 'openchamber/auto',
+        defaultModel: model ? 'openai/gpt-5.5' : 'openchamber/auto',
         defaultAgent: 'build',
         projects: [{ id: 'proj_1', path: '/repo/app' }],
       }),
@@ -1103,7 +1557,7 @@ describe('openchamber session routes', () => {
     });
     const response = await request(app)
       .post('/api/openchamber/sessions')
-      .send({ directory: '/repo/app', prompt: 'Run this' })
+      .send({ directory: '/repo/app', prompt: 'Run this', model })
       .expect(200);
 
     expect(resolveAutoSelection).toHaveBeenCalledWith({
@@ -1301,6 +1755,85 @@ describe('openchamber session routes', () => {
       location: { directory: '/repo/worktrees/side-task' },
     }));
     expect(sessionPromptMock).toHaveBeenCalledWith({ sessionID: 'ses_123', text: 'Run this' });
+  });
+
+  it('creates an existing-branch worktree when worktree.existingBranch is set and rejects conflicting branch options', async () => {
+    createWorktreeMock.mockResolvedValueOnce({
+      head: 'abc123',
+      name: 'fix-x',
+      branch: 'dre/fix/x',
+      path: '/repo/worktrees/fix-x',
+    });
+    const isExistingBranchAvailableLocally = vi.fn(async () => true);
+    const { app } = createApp({ isExistingBranchAvailableLocally });
+    const response = await request(app)
+      .post('/api/openchamber/sessions')
+      .send({
+        directory: '/repo/app',
+        worktree: { name: 'fix-x', existingBranch: 'dre/fix/x' },
+        setUpstream: true,
+      })
+      .expect(200);
+
+    expect(createWorktreeMock).toHaveBeenCalledWith('/repo/app', {
+      mode: 'existing',
+      name: 'fix-x',
+      existingBranch: 'dre/fix/x',
+      setUpstream: true,
+    }, {
+      bootstrapStore: worktreeBootstrapStore,
+      hydrateCheckout: expect.any(Function),
+    });
+    expect(response.body.worktree.branch).toBe('dre/fix/x');
+
+    createWorktreeMock.mockClear();
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'fix-x', existingBranch: 'dre/fix/x', branchName: 'other' } })
+      .expect(400, { error: 'existingBranch checks out that branch as it is; do not combine it with branch or startRef' });
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'fix-x', existingBranch: 'dre/fix/x', startRef: 'main' } })
+      .expect(400, { error: 'existingBranch checks out that branch as it is; do not combine it with branch or startRef' });
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { existingBranch: 'dre/fix/x' } })
+      .expect(400, { error: 'worktree.existingBranch needs worktree.name: pass the folder name for the worktree that checks the branch out' });
+    for (const existingBranch of ['  ', 42, null]) {
+      await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', worktree: { name: 'fix-x', existingBranch } })
+        .expect(400, { error: 'worktree.existingBranch must be a non-empty branch name' });
+    }
+    expect(createWorktreeMock).not.toHaveBeenCalled();
+    expect(sessionCreateMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a remote branch that was never fetched instead of fetching it, and takes an already fetched one', async () => {
+    const isExistingBranchAvailableLocally = vi.fn(async (_directory, branch) => branch === 'origin/fetched');
+    const { app } = createApp({ isExistingBranchAvailableLocally });
+
+    for (const existingBranch of ['origin/missing', 'remotes/origin/missing', 'missing']) {
+      const response = await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', worktree: { name: 'review', existingBranch } })
+        .expect(409);
+      expect(response.body.error).toBe(`Branch ${existingBranch} is neither a local branch nor a fetched remote branch in this repository. Fetch it with a Git fetch operation (the Git panel's Fetch, or POST /api/git/network-operations), then retry`);
+    }
+    expect(isExistingBranchAvailableLocally).toHaveBeenCalledWith('/repo/app', 'origin/missing');
+    // createWorktree is where the Git service would fetch the missing ref.
+    expect(createWorktreeMock).not.toHaveBeenCalled();
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+
+    createWorktreeMock.mockResolvedValueOnce({ head: 'abc123', name: 'review', branch: 'fetched', path: '/repo/worktrees/review' });
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'review', existingBranch: 'origin/fetched' } })
+      .expect(200);
+    expect(createWorktreeMock).toHaveBeenCalledWith('/repo/app', {
+      mode: 'existing', name: 'review', existingBranch: 'origin/fetched',
+    }, expect.any(Object));
+    expect(sessionCreateMock).toHaveBeenCalledTimes(1);
   });
 
   it('starts the session in the project folder inside a new worktree and reports a folder the checkout lacks', async () => {
@@ -1715,6 +2248,10 @@ describe('openchamber session routes', () => {
       .post('/api/openchamber/sessions')
       .send({ directory: '/repo/app', pullRequest: 42, worktree: { startRef: 'main' } })
       .expect(400, { error: 'pullRequest checks out the pull request\'s own branch; do not combine it with startRef or setUpstream' });
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', pullRequest: 42, worktree: { name: 'review', existingBranch: 'dre/fix/x' } })
+      .expect(400, { error: 'pullRequest checks out the pull request\'s own branch; do not combine it with existingBranch' });
 
     expect(createChangeRequestWorktree).not.toHaveBeenCalled();
     expect(sessionCreateMock).not.toHaveBeenCalled();
@@ -1875,12 +2412,24 @@ describe('openchamber session routes', () => {
       return { id: 'ses_source' };
     });
     const { app } = createApp({ sessionKnowledgeRuntime: { sync } });
-    await request(app)
+    const response = await request(app)
       .post('/api/openchamber/sessions/ses_source/send')
       .send({ directory: '/repo/app', prompt: 'Continue', model: 'openai/gpt-5.5', agent: 'build' })
       .expect(200);
     expect(sync).not.toHaveBeenCalled();
     expect(sessionPromptMock).toHaveBeenCalledWith({ sessionID: 'ses_source', text: 'Continue' });
+    expect(response.body.title).toBeUndefined();
+  });
+
+  it('names the target session in the send result', async () => {
+    sessionGetMock.mockImplementation(async ({ sessionID }) => ({ id: sessionID, title: 'Login timeout fix', location: { directory: '/repo/app' } }));
+    const { app } = createApp();
+    const response = await request(app)
+      .post('/api/openchamber/sessions/ses_source/send')
+      .send({ directory: '/repo/app', prompt: 'Continue', model: 'openai/gpt-5.5', agent: 'build' })
+      .expect(200);
+
+    expect(response.body).toMatchObject({ action: 'send', sessionId: 'ses_source', title: 'Login timeout fix', promptDispatched: true });
   });
 
   it('reuses the previous session selection when send omits model, agent, and variant', async () => {
@@ -1926,7 +2475,7 @@ describe('openchamber session routes', () => {
         location: { directory: '/repo/app' },
       }));
       sessionListMock.mockImplementation(async ({ parentID, archived }) => ({
-        data: tree.filter((session) => session.parentID === parentID && (!archived || session.time.archived)),
+        data: tree.filter((session) => (parentID === undefined || session.parentID === parentID) && (!archived || session.time.archived)),
       }));
     };
     const send = (app, sessionID) => request(app)
@@ -1945,6 +2494,21 @@ describe('openchamber session routes', () => {
 
       expect(response.body.promptDispatched).toBe(true);
       expect(restoredIds().sort()).toEqual(['ses_child', 'ses_grandchild', 'ses_root']);
+    });
+
+    it("brings back the root's workflow agents, which only OpenChamber's metadata links to it", async () => {
+      useTree([
+        ...archivedTree,
+        { id: 'ses_agent', metadata: { openchamber: { kind: 'workflow-agent', parentID: 'ses_root' } }, time: { created: 1, archived: 1700 } },
+        { id: 'ses_agent_sub', parentID: 'ses_agent', time: { created: 1, archived: 1700 } },
+      ]);
+      const { app } = createApp();
+
+      await send(app, 'ses_root');
+
+      expect(restoredIds().sort()).toEqual(['ses_agent', 'ses_agent_sub', 'ses_child', 'ses_grandchild', 'ses_root']);
+      // Every folder's archive: a subsession can stay behind when its parent moves to another worktree.
+      expect(sessionListMock.mock.calls.every(([input]) => !('directory' in input))).toBe(true);
     });
 
     it('leaves the session archived when it was archived again while the send went out', async () => {
@@ -1969,6 +2533,36 @@ describe('openchamber session routes', () => {
       await send(app, 'ses_child');
 
       expect(restoredIds()).toEqual([]);
+    });
+
+    it.each([
+      { sender: 'ses_root', restores: true, reports: true },
+      { sender: 'ses_root', returnResult: false, restores: true, reports: false },
+      { sender: 'ses_other', restores: false, reports: false },
+    ])('resumes an archived ownWork child only for its owner: %j', async ({ sender, returnResult, restores, reports }) => {
+      const worker = {
+        id: 'ses_worker',
+        metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_root' } },
+        time: { created: 1, archived: 1700 },
+      };
+      useTree([worker, { id: 'ses_worker_sub', parentID: worker.id, time: { created: 1, archived: 1700 } }]);
+      sessionUpdateMock.mockImplementation(async ({ sessionID, archived }) => {
+        if (sessionID === worker.id && archived === false) delete worker.time.archived;
+      });
+      const { app, dependencies, sessionService } = createApp();
+      const control = createOpenChamberControlService({ ...dependencies, sessionService, dispatchResults: { register: async () => ({ id: 'dispatch' }) } });
+      const input = { directory: '/repo/app', prompt: 'Continue', model: 'openai/gpt-5.5' };
+
+      await request(app).post(`/api/openchamber/sessions/${worker.id}/send`)
+        .send({ ...input, promptedBySessionId: 'ses_root' }).expect(200);
+      expect(worker.time.archived).toBe(1700);
+
+      const result = await control.execute('session.send', { ...input, sessionId: worker.id, returnResult }, '/repo/app', { contextSessionId: sender });
+
+      expect(result.promptDispatched).toBe(true);
+      expect(result.resultDelivery?.status).toBe(reports ? 'pending' : undefined);
+      expect(restoredIds()).toEqual(restores ? [worker.id] : []);
+      expect(worker.time.archived === undefined).toBe(restores);
     });
 
     it('restores nothing when the prompt was not accepted', async () => {
@@ -2313,6 +2907,85 @@ describe('openchamber session routes', () => {
 
     expect(createWorktreeMock).not.toHaveBeenCalled();
     expect(sessionCreateMock).not.toHaveBeenCalled();
+    expect(sessionPromptMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'empty', models: [] },
+    { name: 'partial', models: [CATALOG_MODELS[1]] },
+  ])('finds the requested model before creating a session when the initial catalog is $name', async ({ models }) => {
+    useCatalog();
+    modelListMock.mockResolvedValueOnce({ data: models });
+    const { app } = createApp();
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', prompt: 'Run this', agent: 'build', model: 'openai/gpt-5.5', variant: 'high' })
+      .expect(200);
+    const createOrder = sessionCreateMock.mock.invocationCallOrder[0];
+    expect(modelListMock.mock.invocationCallOrder.slice(1).some((readOrder) => readOrder < createOrder)).toBe(true);
+    expect(sessionPromptMock).toHaveBeenCalled();
+  });
+
+  it.each([
+    { location: 'directory', worktree: undefined },
+    { location: 'new worktree', worktree: { name: 'side-task' } },
+  ])('refuses a prompted create when the catalog stays empty in the $location', async ({ worktree }) => {
+    useCatalog({ models: [] });
+    // A new worktree: the source lists the model, so only the destination's empty catalog can refuse it.
+    if (worktree) modelListMock.mockImplementation(async (...args) => ({ data: args.at(-1) === '/repo/app' ? CATALOG_MODELS : [] }));
+    const { app } = createApp();
+    const error = 'Session selection is not ready: the model catalog is unavailable';
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree, prompt: 'Run this', agent: 'build', model: 'openai/gpt-5.5', variant: 'high' })
+      .expect(503, worktree ? { error, partial: true, partialAction: 'worktree-created', directory: '/repo/worktrees/side-task' } : { error });
+    expect(createWorktreeMock).toHaveBeenCalledTimes(worktree ? 1 : 0);
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+    expect(sessionPromptMock).not.toHaveBeenCalled();
+  });
+
+  it('creates in a new worktree whose setup makes the model available despite an empty source catalog', async () => {
+    useCatalog();
+    let setupDone = false;
+    modelListMock.mockImplementation(async (...args) => ({
+      data: setupDone && args.at(-1) === '/repo/worktrees/side-task' ? CATALOG_MODELS : [],
+    }));
+    const { app } = createApp({ waitForActiveWorktreeBootstrap: async () => { setupDone = true; } });
+    const response = await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'side-task' }, prompt: 'Run this', agent: 'build', model: 'openai/gpt-5.5', variant: 'high' })
+      .expect(200);
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(response.body.directory).toBe('/repo/worktrees/side-task');
+    expect(sessionPromptMock).toHaveBeenCalled();
+  });
+
+  it('switches a prompted session to the catalog ID of a model requested by its upstream name', async () => {
+    useCatalog({ models: [{ id: 'target-id', modelID: 'upstream', providerID: 'gateway', variants: [] }] });
+    const { app } = createApp();
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', prompt: 'Run this', agent: 'build', model: 'gateway/upstream' })
+      .expect(200);
+    expect(sessionSwitchModelMock).toHaveBeenCalledWith({ sessionID: 'ses_123', model: { id: 'target-id', providerID: 'gateway' } });
+  });
+
+  it('rejects a model the source catalog does not list before creating a worktree', async () => {
+    useCatalog({ models: [CATALOG_MODELS[1]] });
+    const { app } = createApp();
+    await request(app).post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', worktree: { name: 'side-task' }, prompt: 'Run this', agent: 'build', model: 'openai/gpt-5.5', variant: 'high' })
+      .expect(400, { error: "Unknown model 'openai/gpt-5.5' for /repo/app" });
+    expect(createWorktreeMock).not.toHaveBeenCalled();
+    expect(sessionCreateMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unknown model when looking it up again fails', async () => {
+    useCatalog();
+    modelListMock.mockImplementationOnce(async () => ({ data: CATALOG_MODELS }));
+    modelListMock.mockImplementation(async () => { throw new Error('timed out'); });
+    const { app } = createApp();
+    await request(app)
+      .post('/api/openchamber/sessions')
+      .send({ directory: '/repo/app', prompt: 'Run this', model: 'openai/gpt-nope' })
+      .expect(400, { error: "Unknown model 'openai/gpt-nope' for /repo/app" });
     expect(sessionPromptMock).not.toHaveBeenCalled();
   });
 

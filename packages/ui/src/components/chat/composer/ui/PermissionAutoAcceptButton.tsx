@@ -1,12 +1,3 @@
-/**
- * Cycles how this session answers tool permissions: ask, safety net, accept
- * everything. The safety net is left out of the cycle while no classification
- * provider can run it.
- *
- * The pointer guards keep a tap from dismissing the mobile keyboard: on
- * Android's resizes-content viewport the keyboard-close relayout moves this
- * button mid-tap and the click never lands.
- */
 
 import React from 'react';
 
@@ -19,13 +10,14 @@ import type { PermissionMode } from '@/stores/utils/permissionAutoAccept';
 import { TooltipLabelWithShortcut } from '@/components/ui/action-toolbar';
 import { formatShortcutForDisplay, getEffectiveShortcutCombo } from '@/lib/shortcuts';
 import { useUIStore } from '@/stores/useUIStore';
+import { permissionModesLockLabelKey, type PermissionModesLock } from '@/stores/usePermissionHookStore';
 
 type PermissionAutoAcceptButtonProps = {
     footerIconButtonClass: string;
     iconSizeClass: string;
     isInteractive: boolean;
-    /** Already passed through `displayedPermissionMode`. */
     permissionMode: PermissionMode;
+    modesLock?: PermissionModesLock | null;
     handlePermissionModeCycle: () => void;
     withTooltip?: boolean;
 };
@@ -44,11 +36,14 @@ export const PermissionAutoAcceptButton = React.memo(function PermissionAutoAcce
         iconSizeClass,
         isInteractive,
         permissionMode,
+        modesLock = null,
         handlePermissionModeCycle,
         withTooltip = false,
     } = props;
 
-    const label = permissionMode === 'safety'
+    const label = modesLock
+        ? t(permissionModesLockLabelKey(modesLock))
+        : permissionMode === 'safety'
         ? t('chat.chatInput.permissionMode.safety')
         : permissionMode === 'auto'
             ? t('chat.chatInput.permissionMode.auto')

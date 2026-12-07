@@ -11,23 +11,18 @@ import { useI18n } from '@/lib/i18n';
 import { useProjectsStore } from '@/stores/useProjectsStore';
 import { useProjectsInSidebarOrder } from '@/components/session/sidebar/list/useProjectsInSidebarOrder';
 import type { TrackerAPI, TrackerContainerMapping, TrackerMappingResult, TrackerProviderId } from '@/lib/api/types';
+import { trackerProjectContainers } from '@/lib/trackers/projectMapping';
 import { trackerSettingsCopy } from './trackerSettingsCopy';
 
 type MappingView = { defaultProjectPath: string | null; containers: TrackerContainerMapping[] };
 
 const toView = (result: TrackerMappingResult): MappingView | null => (
-  result.connected ? { defaultProjectPath: result.defaultProjectPath, containers: result.containers } : null
+  result.connected ? { defaultProjectPath: result.defaultProjectPath, containers: trackerProjectContainers(result.containers) } : null
 );
 
 const NONE = '__none__';
 const INHERIT = '__inherit__';
 
-/**
- * Which OpenChamber project a session started from a tracker item opens in:
- * a default, and optionally one per container (a Linear team). Shown for a
- * connected tracker with `projectMapping`; re-read when the current account
- * changes, because containers belong to the account.
- */
 export function TrackerProjectMapping({
   trackers,
   providerId,
@@ -36,7 +31,6 @@ export function TrackerProjectMapping({
 }: {
   trackers: TrackerAPI;
   providerId: TrackerProviderId;
-  /** The tracker's product name, for sentences that name it. */
   provider: string;
   accountId: string | null;
 }) {

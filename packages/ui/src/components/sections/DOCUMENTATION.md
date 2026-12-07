@@ -30,8 +30,13 @@ The contract, implemented by `shared/SettingsAutosave.tsx`:
   reports through the page: `agents/AgentPermissionsEditor.tsx` hands its save
   routine to `AgentsPage` via `registerSave`, and the page's save runs it, so a
   failure is reported once.
-- Saves run serially. A save request received during a write queues one follow-up
-  using the latest committed form state. Unmounting prevents that follow-up.
+- Saves run serially. A save request received during a write queues one follow-up,
+  which runs the save routine of the latest render that asked, so it writes the
+  values the user had when they asked. Unmounting prevents that follow-up.
+  A page that switches between entities passes the selection as the hook's
+  `scope`: follow-ups are then queued one per scope, so an edit made on an
+  entity the user has since left still lands in that entity's file (#8163).
+  Agents passes it.
 
 Do not route these pages through `reportSettingsSaveState` / `showSaveStatus`.
 That indicator belongs to settings persisted by `updateDesktopSettings`, and it
@@ -51,7 +56,30 @@ Behavior only normalizes the submitted prompt if the user has not changed it.
 
 Scope reconciliation to the selected entity and Settings directory. Selecting
 another entity hydrates its form, and an older save completion must not replace
-its baseline. Runtime endpoint changes remount Settings through the keyed
+its baseline. Agents keeps one baseline (the form as last read or written, and
+the stored entity) per selection, so a save of the agent the user left compares
+and writes against that agent's file, never the newly read one. The permission
+editor is keyed by the selection and registers one save handle per instance,
+which carries the instance's unsaved change. An instance that unmounts with an
+unsaved change is kept for its agent; an instance that mounts again
+(StrictMode) takes its handle back. A new instance for that agent takes the
+kept change over when it has read the file, so the change and any later one
+are written together and the change shows at once. A save that runs before
+that writes the kept change itself; when the instance on screen then had
+nothing to write, the editor remounts so it reads the file again. When the agent is on screen, a
+save advances its baseline only if the form still shows what was written. Coming
+back to an agent while its write is held reads the file before the write lands;
+leaving the baseline at that read lets the re-read after the write bring the form
+up to date, where an advanced baseline would mark the stale form dirty and write
+it back on the next blur. Until the newly selected agent's config has been read, its
+form stays disabled: the fields still show the previous agent, a save has no
+baseline to compare against, and the read would overwrite whatever was typed, so
+an edit made then was lost or written next to stale values (the
+`agents.edit.autosave` and `agents.model.override-clear` failures under load). The model picker is disabled with it, a save checks the same
+readiness, and opening a new-agent draft clears it, so coming back to an agent
+waits for that agent to be read again. A read that fails says so with Retry and
+keeps the form disabled: saving fields that were never read would overwrite the
+agent's file with whatever the form still showed. Runtime endpoint changes remount Settings through the keyed
 `SyncProvider` in `App.tsx`.
 
 ### Creating an entity
@@ -64,6 +92,19 @@ on disk. Once the entity exists, the page switches to the autosave rules above.
 
 `skills/` follows the same split for supporting files: editing an existing file
 writes when the dialog closes, while a new file is only created on confirm.
+`skills/useSupportingFileDialog.ts` owns that dialog's state.
+Every way of closing that dialog writes only if the text differs from what was
+loaded, so looking at a file never rewrites it. The editor holds LF, so the
+comparison ignores line endings. An edited file whose every line break was CRLF
+is written back as CRLF; a file with mixed endings is written with LF. A file
+that fails to load, or whose response carries no string `content`, closes the
+dialog with an error: `readSupportingFile` throws, and an empty editor never
+stands in for the file. An empty file opens normally.
+
+The skill page fills its create form from the draft once per draft and editor
+(`skills/useDraftFill.ts`). Its details effect also runs on every skill list
+refresh, so filling on each run reset a typed name, location and pending files
+back to the draft's `new-skill` in User when a list read landed mid-form.
 
 ## Providers
 
@@ -86,6 +127,61 @@ and only `integration.list` waits for it. An unscoped write landed in the home
 location, which nobody had read yet: it booted there and answered
 "Integration not found", so every first connect failed and the retry worked.
 `credential.*` routes are not location-bound and stay unscoped.
+
+On the Providers page that location is the project selected in Settings
+(`useSettingsDirectory`), the same one `PUT /api/provider` writes a custom
+provider's config for; elsewhere it is the chat's project. A provider kept in a
+project's own config exists only in that project, so a key sent to the chat's
+project answered "Integration not found" on every retry, and a list read there
+showed the provider as not connected. The API key form, the OAuth and external
+sign-ins and the custom provider form all take that project.
+
+The Settings project may be one OpenCode has not opened yet. Since 2.4 such a
+location answers `integration.list` with an empty list until its plugins load,
+which showed "Connect provider" with only the custom provider card; the read
+first waits for the location's plugins (`requireLocationPlugins`, up to 5 s)
+and fails rather than returning an empty catalog.
+
+### Why the block notice reads each config document
+
+A `provider.use` deny removes the provider from OpenCode's model and provider
+lists. The grid takes names from configured providers and connected provider
+integrations, since the integration list also includes unconnected entries.
+The selected project's config documents give the deciding rule and its file.
+Policy and integration reads belong to the selected project and runtime.
+The reads are independent so configured providers can still show when the
+integrations read fails.
+
+The names come from connected model sources, plus OpenCode Zen signed out,
+which still activates its free models without a connection. Zen and Claude Agent
+also register a web search provider under their integration ID, and a
+`provider.use` deny leaves that search provider in place, so the search list
+alone does not mark an integration as search-only. OpenCode's built-in search
+integrations (Exa, Tavily and the like) carry no search metadata and leave the
+search list under a `websearch.use` deny or in a cold location, so they are
+named and stay out.
+
+OpenCode translates the app's Disable action to an exact `provider.use` deny.
+An exact deny waits for the Disabled providers list to identify its owner.
+Entries in that list keep their Enable action. Disable is offered only after
+that list was read; a runtime without the route (VS Code, which has no disable
+route, or a server answering 404) offers no Disable and treats every exact deny
+as a config rule, while a pending or failed read hides both. A failed refresh
+keeps the entries already listed, so their Enable action stays reachable.
+After Enable, OpenCode keeps the old exact deny until it reloads the config, so
+that provider's exact deny stays unattributed until the next list read.
+
+After saving a custom provider, OpenCode accepts its key only once that location
+has loaded the new provider, and a location nobody opened yet first waits for
+its plugins to start: 5.6 s with a plugin that takes 5 s, past the old 3.75 s of
+retries. `storeKeyAfterConfigWrite` in `providers/provider-key-writes.ts`
+retries "Integration not found" for up to 30 s.
+
+### Why retry the key and not wait for an event
+
+The reload announces itself with `config.updated`, `integration.updated` and
+`provider.updated`, but for every location at once and without naming the
+provider, so a retry after each event is the same as retrying on a timer.
 
 An integration method can declare a `form` (an Azure resource name, a
 Cloudflare account id). OAuth, external and API key methods render it through
@@ -120,6 +216,30 @@ server machine, mark their own card In use, or the key card when the provider
 has no card of that kind. In enterprise mode the cards keep the stored accounts and
 offer nothing new.
 
+OpenCode Go keeps keys under its own `opencode-go` integration, and reads only
+the Console's `opencode` integration once a Console account serves it. So
+while that holds, the key card saves into the Console integration
+(`getKeyIntegrationId`), where the key lists beside the sign-ins with its own
+Use. A key stranded under `opencode-go` from before keeps its Use too: the
+server moves it among the Console accounts when picked
+(`packages/web/server/lib/guests/provider-accounts.ts`). VS Code has no such
+server and the native mobile app can meet an older one, so there a stranded
+key reads "not in use" (`serverMovesStrandedKeys`). Other providers the
+Console routes keep their key under their own integration: that key belongs to
+another service than the Console's gateway.
+
+The usage-limit checkbox reads "Use the next account…" for a provider the
+Console serves, where failover borrows the next account and the active one
+stays, and "Switch accounts…" elsewhere, where the next account becomes
+active (`borrowsAccountsOnLimit`,
+`packages/web/server/lib/limit-failover/DOCUMENTATION.md`).
+
+Accounts in one card that share a name show the day each was added under the
+name ("Signed in · added Oct 22, 2026"); two sign-ins to one Console workspace
+both carry the workspace's name. OpenCode does not report when a credential
+was made, so the day is read from its id (`ascendingIdCreatedAt`), which keeps
+the low bits of the creation clock and is right for 2.2 years.
+
 The cards replaced a separate account list over an "Add account" panel that
 stacked the key form and the sign-in buttons. That panel read as steps to
 complete in order: people saved a key and then signed in as well, and only
@@ -138,6 +258,26 @@ serves), `usesMachineCredentials` counts that as credentials: the card shows
 OpenCode config is switched on (`activation: "enabled"`) even without a key, so
 activation alone is not a sign-in signal.
 
+A provider page offers Remove when a config layer defines the provider (any
+of user, project, `OPENCODE_CONFIG`) and enterprise mode is off. After a
+confirmation that names the files, it reads the integration list again (a key
+saved while the dialog was open goes too, and a failed read stops before
+anything changes), deletes the provider's stored credentials, then sends `DELETE /api/provider/:id/auth?scope=all`, which takes
+the entry out of every layer, and clears the custom icon and logo so a provider
+added again under that ID starts clean. Disable stays the way to keep a
+catalog provider but hide it; Disconnect removes credentials and keeps the
+entry. Only the provider's own integration loses credentials: a custom provider
+that borrows another integration's key through `canonical` leaves that account
+alone.
+
+### Why credentials go before the config entry
+
+When the config write fails after the credentials are gone, the provider is
+still listed and Remove runs again; the page refreshes its sources and
+integrations after every attempt for that reason. In the other order a failed credential
+delete leaves OpenCode holding a key for a provider no page shows, with no
+control left to delete it.
+
 The custom-provider form can discover models before save through
 `POST /api/provider/discover-models`. Discovery is a one-time prefill the user
 starts with "Find models": they pick which returned models to add, the review
@@ -146,12 +286,84 @@ maintainer decision; never add a recurring refresh). Provider metadata wins
 field by field and models.dev fills the gaps. Discovery failure never removes
 rows or blocks saving.
 
+The custom-provider form recognizes the bundled OpenCode adapters for its three protocols, including `anthropic-compatible`. An edit keeps the stored bundled provider package while its protocol stays the same. A stored package the form has no protocol for, such as a hand-written `@opencode/ai/providers/google`, is kept the same way (the protocol field shows Chat Completions), and a reasoning level typed for it is saved as a bare id, since the form knows no settings spelled for that adapter; the server accepts such a package only as the value already stored. While the stored entry is unread, the form keeps such a package from the live provider too: OpenCode reports a built-in implementation for an `aisdk:` package, so a built-in live package says nothing about the stored one, but a package outside the form's list is the stored one. A bundled package spelled with `aisdk:` is a broken earlier save and is replaced by the protocol's adapter. Picking a protocol selects that protocol's default AI SDK package and drops a kept package the form has no protocol for, Chat Completions included, since the picker shows Chat Completions for it (`custom-provider-package.ts`). The live catalog fills missing display fields but never supplies a package to persist; retained model packages belong to the server's merge.
+
+The custom-provider form has a "Client certificate" section (certificate,
+private key, passphrase) for gateways that require mutual TLS; "Find models"
+presents the same certificate. It is on the custom form only: public APIs
+never ask for a client certificate, so on built-in providers the fields would
+be noise. Paths are saved as `{file:path}` references and only full paths are
+accepted, because OpenCode resolves a relative path beside its config file
+while discovery runs elsewhere, so the same path would read two different
+files. The server keeps a certificate the form never read
+(`packages/web/server/lib/opencode/DOCUMENTATION.md`, `providers.js`).
+
+"Model defaults from" sets the provider's `canonical`: OpenCode then gives each
+model whose ID that catalog provider also lists its limits, capabilities, costs
+and reasoning levels, under whatever the model row sets itself. The choices are
+every provider in the running OpenCode's integration list, connected or not,
+without MCP sign-ins, web search and well-known logins, which are keyed by their
+origin URL rather than a provider ID (`listCanonicalProviders`), passed in by the
+Providers page, which has already read that list. OpenCode copies the source
+provider's settings, headers and body into this one, so the server refuses a
+source whose config entry sets any of them: a gateway's TLS certificate or
+headers would otherwise go to this provider's endpoint. OpenCode copies from its own
+provider registry, and the models.dev feed OpenChamber fetches is older and
+misses providers OpenCode has, so that feed is not the source. The list has
+a few hundred entries, so `CanonicalProviderPicker` is searchable and mounts rows
+in steps as its end scrolls into view, with a sheet on the phone; None leads the
+unfiltered list. A saved value the list lacks stays as an option, and a list that
+fails to load shows a note and keeps the saved value. None sends null to clear
+it; a stored entry the page could not read sends nothing, so the server keeps it.
+OpenCode cannot unset `canonical` from a higher config layer, so None only removes
+the edited layer's value: when a lower layer sets one (`inheritedCanonical` from
+the source route, carried on the edit form's initial state), the field says which
+provider still applies and in which file, ahead of the note about a list that failed.
+
 Model rows render collapsed (name, id, limits, non-text inputs) so a provider
 with dozens of models stays scannable; a row added by hand opens, and a row
 with a validation error opens on submit. Capabilities are written to the
-OpenCode config only when they are known (saved config, discovery, or the
-user's edit, `capabilitiesKnown`); otherwise the key is left out so a save
-never replaces what OpenCode knows about a model with a text-only default.
+OpenCode config field by field, only those that are known (saved config,
+discovery, or the user's edit, `capabilitiesKnown`); the rest are left out so a
+save never replaces what OpenCode knows or inherits from the canonical provider
+with a text-only default. Turning tools off writes `tools` alone. Discovery
+fills each field from the provider first, then the matched catalog model. A field
+neither reports stays unset. When editing a stored model, the form shows the
+editable categories OpenCode resolved for each missing list. Unchecking one
+inherited category keeps the other editable categories, and the list stays out
+of the config until changed. Unknown entries survive in lists the model already
+stores.
+
+Each model row has four optional prices in USD per million tokens (input,
+output, cache read, cache write), written as the model's `cost` in OpenCode's
+shape (`input`, `output`, `cache.read`, `cache.write`); OpenCode bills sessions
+and the model picker shows the price from it. OpenCode requires input and output
+in a `cost`, so once any price is filled those two are required; a comma
+works as the decimal separator, as a phone's decimal keypad types it. The row
+shows only the price the stored config entry holds, never the one OpenCode
+resolved: that may come from the "Model defaults from" provider, and writing it
+back would pin a catalog price into the config. A row sends its prices only when
+the user changed them (or the model ID): an untouched stored price is neither
+checked nor sent, so a value the form would refuse never blocks saving other
+fields, and a form left open in another window cannot restore a price cleared
+since. Clearing all four sends `cost: null`, and only for a row that showed a
+stored price; a row whose entry the form could not read sends nothing, so the
+server keeps what is there. A model added from "Find models" arrives with the
+price its gateway declares, filling the same four fields once, and saves through
+that same path like a typed price. Discovery and saved config are read by
+different parsers: a discovered price (`providers/discovered-model.ts`) is used only when it is a complete
+non-negative base price (input and output, with optional cache amounts), and
+anything else leaves that row's price fields empty while the model stays
+selectable; a gateway's tiered price is not imported. A stored list with context-size tiers shows its base
+entry (the one without `tier`); a new base price keeps the tiers, a lone tier
+included, and clearing removes only the base price: tiers the form does not show
+are never deleted, and with no tiers the whole `cost` goes. A cleared price is
+gone from config only: when the model ID exactly matches a models.dev model,
+OpenCode still resolves that catalog price, and the model picker shows it. Tiers
+left behind replace that catalog price in OpenCode, which bills a request below
+the smallest tier at zero; the picker then shows no price rather than a tier's. There
+is no tier editor (a maintainer decision). The row's number fields, limits and prices,
+are parsed, checked and turned into config in `providers/model-numbers.ts`.
 
 Custom-provider icons are OpenChamber profile preferences, keyed by provider
 ID. They are not written into OpenCode config because OpenCode has no provider
@@ -162,7 +374,7 @@ the message footer agree. The status chip and footer used to draw the logo
 URL themselves, which skipped a chosen icon.
 
 Any provider can also carry an uploaded logo image (`lib/customProviderLogos.ts`,
-routes in `packages/web/server/lib/opencode/provider-logo-routes.js`).
+routes in `packages/web/server/lib/appearance/provider-logo-routes.js`).
 `ProviderLogo` draws it first, then a chosen icon, an active extension's logo
 (`contributes.providerLogos`, `lib/guests/provider-logos.ts`), the bundled logo,
 the models.dev logo and the generic fallback. An upload or an extension's logo
@@ -212,6 +424,19 @@ the list again on every visit and after every credential write, a read
 started earlier never replaces a later one, and a snapshot from another
 runtime is ignored.
 
+### Why an edit keeps the stored provider adapter
+
+Two adapters can implement the same API protocol and still load through different OpenCode paths. Replacing a bundled adapter with the form's AI SDK default during an unrelated edit changes the provider the user configured.
+
+### Why a discovered price has no stored baseline
+
+A model added from "Find models" fills the row's price fields from the cost its
+gateway declares, but leaves the row's saved baseline empty, so a save writes
+that price. Reusing the stored-price path would mark it unchanged and send
+nothing, because "unchanged" there means the config already holds it. The
+baseline also stays the only source for showing a price: what OpenCode resolved
+from the canonical provider is never copied into a discovered row either.
+
 ### Why runtime-only MCP rows wait for the config read
 
 The MCP grid adds runtime-reported servers only after the directory's first
@@ -255,6 +480,26 @@ scoped to the selected server's directory and stops after 9 reads spaced
 750 ms apart, including when a header/token-auth remote server has no OAuth
 integration. Leaving the selection discards the result.
 
+### Why only paste attempts retry a lost status read
+
+Only paste attempts back off and retry a lost status read because the user needs
+to return from the browser with the redirect address while the server is still
+waiting for it. A server reply that says the attempt failed, expired, or is
+missing ends the wait immediately because it settles the attempt, as does Cancel.
+
+### Why opening an OAuth server can retry the connection
+
+A separate OpenCode process can save an OAuth credential without updating
+the running app's MCP status. The detail page retries once per selection
+when an enabled remote reports `failed` or `needs_auth` and its matching
+integration has a saved OAuth credential. It waits for the directory's
+policy and checks live status again before reconnecting, so a cached
+failure cannot restart a disconnected server. Switching the server off, or
+any other change that makes it ineligible, while that status read is
+pending cancels the attempt. Sign-in and manual retry
+remain available if the connection still fails. The grid and other
+directories do not retry.
+
 ### Why a failed OAuth server's header says "Sign in again"
 
 When the service rejects the stored token (a refresh answered with 403
@@ -295,10 +540,14 @@ and desktop, not by mobile or VS Code; those use the shared MCP Settings page.
 ### Claude sign-in on Usage
 
 Claude usage reads Claude Code's own login on the server machine, which the
-Providers page cannot add. When Claude reports not configured, the Usage page
-shows `usage/ClaudeCodeSignIn.tsx` in its warning instead of the "go to
-Providers" text. With the opencode-claude plugin installed it mounts the
-plugin's `claude-code` integration sign-in through the shared
+Providers page cannot add. When Claude reports not configured and a Claude
+provider (`anthropic`, `claude`, `claude-agent`, `claude-code`) has a
+connection in OpenCode, the Usage page shows `usage/ClaudeCodeSignIn.tsx` in
+its warning instead of the "go to Providers" text. With no such connection the
+server never reads the Claude Code login, so the page keeps the "go to
+Providers" text: signing in to Claude Code would change nothing. With the
+opencode-claude plugin installed it mounts the plugin's `claude-code`
+integration sign-in through the shared
 `providers/ProviderOAuthMethods.tsx` and re-reads Claude usage once it
 finishes. Without the plugin, or when the integration list cannot be read, it
 shows the `claude auth login` command, which works in both cases.
@@ -455,7 +704,7 @@ an `http-password` field names the secret an HTTP password instead of a token
 (`sourceControlProviderSettings.ts`). Gerrit signs in this way. A settings field
 with the id `sshUrl` adds an instance-level SSH address row, saved through
 `authSetSshUrl`; Gitea and Forgejo use it when `SSH_DOMAIN` differs from the
-web address. Its published kind stays `instance-url` so older clients, which
+web address, and GitLab when `gitlab_ssh_host` does. Its published kind stays `instance-url` so older clients, which
 ignore field ids they do not know, still draw the card.
 `normalizeInstanceInput` reads what the user typed the way the descriptor
 says: an origin or a bare host, HTTPS only (HTTP on loopback where allowed), a
@@ -575,8 +824,14 @@ The page is hidden in VS Code (`metadata.ts`).
 ## Plugin duplicate sources
 
 `plugins/PluginsGrid.tsx` keeps every configuration entry and its editing target.
-A discovered package card is hidden when its normalized target is already
-represented by a declaration or another discovery record. Distinct declarations
+A discovered package card is hidden when a declaration reaches the same
+normalized target through the same switch resource (`policyResource`). A link
+to that directory under another discovery path keeps its card even when the
+real directory is declared, because its status and switch are its own. Two
+discovery records that resolve to the same
+directory (a link in `plugin/` to a package in `plugins/`) keep separate cards,
+because OpenCode reports status and applies switches by discovery path, so one
+card could not show or switch the other. Distinct declarations
 and their options remain separate, including declarations of the same target.
 Editable local files always keep their own cards and file edit/delete actions,
 including files declared in config.
@@ -604,7 +859,7 @@ only ever sends v2.
 | Agent | `system` (the markdown body), `description`, `model` as `provider/model#variant`, `mode`, `steps`, `hidden`, `color`, `request.body.temperature` / `request.body.top_p`, and an ordered `permissions` rule list |
 | Command | `template` (the markdown body), `description`, `agent`, `model` with `#variant`, `subagent` |
 | MCP server | `type` (required), `command` / `url`, `environment`, `headers`, `disabled`, `codemode`, `timeout: { startup, catalog, execution }`, snake_case `oauth` |
-| Provider | `package` with the `aisdk:` prefix, `settings.baseURL`, `headers`, `body`, models keyed by id with `modelID`, `capabilities`, `variants`, `cost.cache.read/write`, `disabled` |
+| Provider | `package` with `aisdk:` for AI SDK adapters or a bare bundled OpenCode package, `settings.baseURL`, `headers`, `body`, models keyed by id with `modelID`, `capabilities`, `variants`, `cost.cache.read/write`, `disabled` |
 | Plugin | `{ package, options }`, serialized as a bare string when there are no options |
 
 Two consequences worth knowing:
@@ -760,3 +1015,191 @@ the theme's canvas and accent.
 
 Imported themes add up quickly (the catalog, a themes folder). Without a cap
 the page below the list moves further down with every import.
+
+## About: the Android app's own update
+
+On the Android app, About shows the app's version with a "Download app
+{version}" button while the app's update check offers a newer APK, the same
+link as the update toast (`openchamber/AboutSettings.tsx`,
+`MobileAppUpdateToast.tsx`). The check button there checks the app build too.
+Closing the toast skips that version for the toast only; the button stays
+until the version is installed. iOS updates through the App Store and gets no
+button. The server's update buttons on the same page name the server or the
+desktop app they replace, never the phone app.
+
+### Why the button lives in About and the toast is not shown again
+
+A user who closed the toast already said no to it, so About is a quiet place
+to find the update instead of a toast that comes back. A second update item
+in the sessions footer was rejected: that item belongs to server updates in
+the browser, and a second meaning there confuses both.
+
+## External tunnel
+
+The server treats `managedRemoteTunnelPresets` in a settings write as the complete
+set and deletes every saved tunnel and token it does not name. Only adding,
+removing and selecting a saved tunnel, and starting one, send the list. Until the
+page has read the saved tunnels once, it hides the saved-tunnel list and reads
+again after a tunnel type is picked, with Start off until that read lands so its
+status snapshot cannot overwrite a tunnel started meanwhile. A type saved on the
+page stays selected
+when a later read completes: while a tunnel runs, status reports the running
+tunnel's type, which shows only in the active status.
+
+### Why hide the list and not show it empty after a failed load
+
+An empty list says nothing is saved, and Create on it would save a one-entry list
+that deletes the tunnels the page never read.
+
+## Invariants
+
+### Drafts, selection and policies
+
+- Settings project selection leaves the chat, session list and file tree in place. Provider detail selection is page-local because the chat's provider selection records a manual model choice.
+- An agent override without a stored mode keeps its resolved mode, so an unrelated edit cannot turn a built-in agent into a subagent. Duplicating carries the stored permission rules into creation.
+- The last agent available to a chat cannot be switched off. Disabled custom agents remain manageable while OpenCode removes them from its runtime list.
+- Policy re-reads keep the last successful rules for the same directory. Changing directories clears them before reading, so failure cannot apply another project's rules. Policy-changing controls wait for a successful read.
+- A selected skill is discarded as missing only after its list loads, since VS Code can select it before that read. Renaming moves the directory in place to preserve supporting files.
+- Snippet editors reset for a different snippet or draft, including a new draft reusing a discarded draft's name. Refreshing the same file preserves edits; an async create selects its result only while that draft remains selected.
+- Routing saves serialize against the runtime where the edit starts. Runtime switches drop pending saves; responses replace only idle drafts, and a response that merely trims the current draft leaves typed whitespace intact.
+- Routing prefills its initial fallback only from a concrete session-default model. Auto cannot prefill the fallback that resolves Auto.
+- Existing `AGENTS.md` content, including an empty file, is authoritative. The stored behavior prompt is a fallback only for a missing file or failed read. Window focus re-reads the file, preserves dirty drafts and carries the exact read content into writes so external edits can be rejected.
+
+### Provider configuration and authentication
+
+- Custom-provider edits start from stored config. Resolved environment variables, headers, generated reasoning levels and certificate PEM text cannot become explicit configuration through an unrelated edit.
+- Provider creation writes the user layer; editing writes the winning existing layer in custom, project, user precedence. Catalog-only providers cannot acquire config editing from matching package or URL metadata alone.
+- Custom-provider config precedes key storage. OpenCode's watcher registers the integration asynchronously, so key storage briefly retries only "Integration not found".
+- Clearing saved reasoning levels sends an empty list; new rows without levels omit the key. Protocol changes rebuild levels because request overlays use protocol-specific spellings.
+- Unchecking an image model writes `chat` explicitly because the server merges over the saved `image` type.
+- Certificate and private key are submitted together. Passphrases retain exact bytes, and an unknown stored certificate stays untouched until the user edits its fields.
+- The custom-provider form hydrates once per provider ID, so parent refreshes preserve in-progress edits.
+- OAuth status, completion and cancellation keep the location client that starts the attempt, even when the app changes project.
+- OAuth runs one method at a time and cancels abandoned attempts, including starts that complete after unmount. Auto-start runs once per mount so renders cannot restart a cancelled sign-in.
+- A pasted redirect URL settles an auto attempt through its existing status poll. A rejected URL leaves the attempt waiting for another paste.
+- Claude Code's CLI opens its own sign-in browser. Its integration URL is informational, so opening it again adds an unrelated documentation tab.
+- Integration forms evaluate conditions in declaration order against active preceding answers. Hidden answers cannot reveal later fields, and hidden fields and blank optional fields stay out of the payload. Methods without a form receive no answer object.
+- Integration defaults fill fields the user has not edited after catalog refreshes. The custom-value sentinel uses a NUL prefix to stay distinct from integration options.
+- Successful credential writes may temporarily mark a provider connected until authoritative integrations arrive. Account switching waits for the server because it owns the active credential.
+- A provider routes through one integration. Credentials under another integration stay removable but cannot be selected for that provider; environment-backed credentials cannot be removed here.
+- A single usable account has no Use action. Its Active mark still distinguishes it from other unusable stored accounts.
+- Automatic account switching is opt-in per provider because another account can intentionally belong to work. Updates start from the latest stored list to preserve other providers' choices.
+- Provider-policy warnings require a successful policy read. That read includes a connected Console workspace's config document, so a read without a `provider.use` deny is a definite claim that policy is missing.
+- Disabled providers remain reachable because OpenCode omits them from its live list. Source-read failure removes only the Project chip, and uncertain credentials never hide a configured custom provider's model editor.
+
+### MCP and source control
+
+- MCP saves carry OAuth fields without editors unchanged because the store rebuilds the entire block. Snippet import accepts v1 and v2 and emits v2; a v1 timeout becomes execution timeout, while startup applies only to local servers.
+- Command import uses paste events because direct clipboard reads can be denied. Only a whole-field single-command paste is split into arguments; partial pastes remain ordinary editing.
+- MCP integration matching uses source and server name because OpenCode owns its registration hash. Lookup retries cover registration completing after the first list read.
+- Runtime MCP status outranks store diagnostics. Policy-blocked servers use the page's blocked state because earlier runtime status is stale.
+- Web-search choice is locked when project configuration overrides the file Settings writes, since a write would immediately appear to revert. Configured providers no longer offered remain named so a missing plugin or typo stays visible.
+- Failed account-list reads preserve an identity's stored account. Only explicit selection changes it; public author writes leave private migration fields to the server.
+- Managed SSH references stay opaque and display only safe labels. Mounting preserves the saved key; a runtime switch clears a reference belonging to another machine.
+- SSH key fields are omitted for other transports. Transport authentication and commit signing remain independent.
+- Re-authentication adds a credential because existing bindings must keep their original credential. Short handles appear only when otherwise identical rows need distinguishing.
+- Stale-address and questionable-account grants remain unresolved in the endpoint editor. The System identity uses effective bindings and reaches every remote through machine Git.
+- Submodule and LFS grants require an identity with an account and transport, excluding legacy identities without them. The repository identity is proposed only for its own instance, including a separate SSH host; another host requires an explicit choice.
+- Instance capabilities reload when descriptor identity changes. Account summaries prefer the acting account because the first account is arbitrary across instances.
+- CLI accounts apply only after an explicit switch. A saved CLI switch with no available account row remains reachable separately.
+- Tracker mappings reload on account change because containers belong to the account. Browser sign-in waits end on leaving the card, so a first successful status read cannot cancel a running wait.
+- Tracker session comments start off because they publish to other people. The server applies the switch to completion and failure comments too.
+- Extension-channel read failure preserves the last list. Approval and pause changes re-read it because they change which channels exist.
+
+### Desktop, models and status
+
+- Either desktop restart action (the network section's Save + restart, Restart now under a changed app option) writes every pending restart draft together. Invalid network drafts block restart so another section's restart cannot discard them. Restart now appears only under the option that changed, so a section at rest shows no disabled button.
+- The Server section exists only while the desktop server runs as its own process; otherwise Start at login stays in Desktop app. Its status says loading, running since, restarting, not responding or unavailable, and an unanswered status read is "unavailable", never "running".
+- The network password is write-only and omitted when unchanged. LAN access requires a valid password draft, and enterprise restrictions remain server-enforced.
+- Global Mini Chat and Quake combos participate in in-app conflict checks. Replacement releases an in-app binding only after the global combo is stored, preserving the working action on failure.
+- Releasing a global combo stores it as unassigned because clearing the setting restores its default and takes the combo back.
+- Shortcut recording suspends the registry and cancels armed sequences because window capture dispatches before field handlers. Recorded Escape stays in the recorder rather than closing Settings.
+- Global shortcuts allow one chord with all 4 modifiers and a key. In-app shortcuts allow sequences with a smaller simultaneous-key limit. macOS Control and Command remain distinct; `mod` means Command there and Control elsewhere, while non-macOS Meta is `super`.
+- The reset dialog stays mounted when its trigger disappears after reset so it can finish closing.
+- Binary selection owns OpenCode restart because other configuration is watched live. Process environment changes reach OpenCode on restart and Git, terminals and project actions on their next run.
+- Project environment never reaches shared managed OpenCode because it serves every project. A changed environment command runs immediately to expose its result.
+- Passkeys are web-only because the other shells do not display the login screen. Capacitor uses native notification permission, suppresses focused notifications and uses generic notification text.
+- Classification, goal automation and per-session warming require an OpenChamber server. VS Code offers OpenCode's global warming and renders existing goal state.
+- Unavailable classification shows the server's effective safety-mode and goal-checker fallback without erasing the saved choice. Administrator-pinned endpoints remain read-only; empty custom-endpoint keys keep the saved key, including draft tests.
+- Server-persisted language survives lost browser storage and reaches other clients. Enterprise font previews show the effective system font where a stored font needs a CDN.
+- Session defaults preserve a chat's manual model and an explicitly selected agent's pinned model. Offered choices require verified credentials and the live catalog.
+- Thinking levels belong to their model and reset on model change. Clearing the goal-model picker explicitly returns to the small model.
+- Walkthrough models exclude only an explicit lack of structured output; missing metadata keeps a model eligible because the catalog omits capabilities for working models.
+- A memory-organizing model missing from the catalog stays named. A removed browser-provider extension shows the built-in provider because the server already falls back to it.
+- Memory refresh follows the persisted setting write; refreshing on the optimistic toggle can read the earlier disabled state and leave the tab hidden.
+- Compaction rollback restores only fields untouched by newer writes. Hand-written values outside the offered steps stay selectable so the saved choice remains visible.
+- Retention fields remain editable with automatic cleanup off because manual cleanup uses them too. The In work block never includes archived sessions.
+- Message-search status reads continue beyond an initially settled answer after a switch because the debounced save can start indexing later.
+- Voice keys stay on the server. Dictation cleanup starts off because it sends text to the small-model provider, and without that model the server retains the transcription. Voice pickers share install state and list installed models plus the default; dictation displays the server's choice when no saved model is available.
+- A custom speech server that lists its voices gets a voice dropdown ending in Custom…; a server without a list keeps the text field. The saved voice changes only when the user picks or types one, so a voice missing from the list shows as Custom… with its value. Typing in the field keeps it in Custom mode until a listed voice is picked, and a list that arrives while the cursor is in the field keeps the field, its text and the focus; the dropdown appears beside it. A failed read names its reason in the line reserved under the field, and a Retry that clears the line hands focus to the voice control. The list is read for a finished address only (on open, when the URL field loses focus, on Enter); whether the stored key goes along is the server's decision (`packages/web/server/lib/tts/DOCUMENTATION.md`). A list longer than 100 voices uses `LongVoicePicker`, with search and rows mounted as it scrolls; its Custom… item stays in view.
+- Usage panels show only their provider's error, so Console budgets survive a failed Go usage read. Balance-only windows omit percentage bars and used captions because they report no usage share.
+- Settings names the Go credential next to its meters and the Console workspace next to its budgets. The two reads can use different accounts when the Go reader falls back to a key.
+- About separates app, connected-server and OpenCode updates. A latest-version toast waits for every relevant check; failed checks keep prior status, and authoritative running versions replace temporary installed-but-not-running state.
+- About offers upgrade commands only for package-manager installations. Update notes cover the offered release range; a stable release offered to Canary has only that release's notes.
+
+### Extensions, plugins and catalogs
+
+- Only local desktop extension installation hands the server a path. Web and remote desktop upload archives; file drops suppress browser navigation.
+- Extension updates serialize so failures leave completed updates intact. A runtime switch ends the batch, and increased capability requests wait for review.
+- Declining a new extension removes it; existing extensions may stay pending. Changed credential grants require approval again, and approval cannot override enterprise refusal.
+- Plugin pending state is per row so one response cannot enable another writing row. Control entries cannot acquire package options or file actions; discovered package directories remain OpenCode-owned.
+- Exact plugin pins update through npm; reinstallable names, ranges, tags and Git targets update through OpenCode. Runtime matching keeps package strings verbatim and resolves relative local paths against their declaring config file.
+- A failed plugin revision outranks a still-active older revision so its failed update remains visible.
+- Failed catalog-list reads disable mutations because an assumed empty list would overwrite other sources. Only identities with their own credential change cloning; System transport uses ordinary Git setup.
+- Catalog skill paths already include their source subpath; prepending it again breaks repository links.
+
+### Isolated spaces and remote connections
+
+- The host owns the isolated-space switch and idle timeout. Timeout fields commit whole edits because each digit would otherwise broadcast an intermediate value to running spaces.
+- Switching isolated spaces off retains files and asks first when spaces run or their count is unknown. Unregistered-project spaces stay reachable; failed reads cannot claim there are none.
+- Unreachable places retain last-seen spaces without reporting zero. Changing the configured machine re-reads places because routing changes with it.
+- Place disk polling runs around observed image downloads and stops on read failure. Bounded settling reads after completion let Docker's disk inventory learn the image size.
+- Place cleanup is unavailable during image download because the host refuses it. Failed download-status reads stop polling and expose the failure rather than leaving a spinner running.
+- Opening SSH switches the runtime to the forwarded URL. Navigating to the remote UI changes the trusted origin and prevents the desktop shell from reconnecting a dropped tunnel.
+- SSH confirmation stays in the page's dialog focus tree because native confirmation can leave Electron on Windows unable to accept text. Leaving the form abandons the operation, including unresolved password persistence.
+- Pairing uses identical device metadata across transports and deduplicates re-pairing by install ID. Direct candidates precede relay in payload order to avoid relay cost where direct access works.
+- Relay redemption uses a temporary tunnel and never persists its admission grant. Saved hosts keep every offered transport and the shared token so home-network access can fall back to relay elsewhere.
+- Re-importing pairing updates the matching server record. Renaming preserves relay credentials and learned addresses; relay-only transport changes require fresh pairing.
+- Pairing auto-close requires successful reads that first see the session and later see it disappear. Failure retains the list; only a matching redeemed client produces a success notification.
+- Device labels name this server's device-list entry; exported connection labels name the issuing server. Dense pairing payloads use high-resolution QR output with low error correction.
+- LAN availability comes from the server bind address, with browser-origin guessing only after read failure. Publishing a remote server to its network requires its UI password.
+- Only reconnecting SSH status runs the stuck-state clock. Saved-host probes run per list identity, hidden pages pause polling and relay-conflict failures retain the last state.
+- A running tunnel's port belongs to its identity, so changing the configured port requires a different tunnel even if its mode is unchanged.
+
+### Shared controls and project editing
+
+- Card menus and switches are siblings of the navigation button to avoid nested interactive controls. Checkbox descriptions with links remain outside the clickable row.
+- Header actions wrap before starving the title. The first rendered section has no leading gap or rule even when earlier platform-specific sections render nothing.
+- Select caps use the scaled control font in `ch` because typography scaling leaves root `rem` unchanged. Number steppers also reserve button space and keep intrinsic width so increment buttons cannot stretch unevenly.
+- Full-width field rows stay in full-width sections; half-width columns use stacked labels because a fixed label column overflows them.
+- Disabled-row explanations stay readable because they say how to enable the option. Required warnings stay visible because touch users cannot be expected to long-press.
+- Info hints and disabled-option tooltips own trigger click handling so Base UI's trigger-press close cannot undo a touch opening. Disabled buttons use wrapper triggers, and popup links retain their clicks.
+- Dragging closes row tooltips because they can consume Escape needed to cancel keyboard dragging. Mobile project selection uses the bottom sheet because select popups cannot scroll long lists within the viewport.
+- Theme preview controls use divs because the app's button SVG rule clears shape fills. Light-theme selected options use canvas color because elevated colors are darker there.
+- Theme list padding and scroll padding match edge fades so focused edge rows remain readable. Keyboard navigation has one tab stop and transfers focus after deletion; a missing stored theme uses the app's first-theme fallback.
+- Theme search ranks substring matches by prefix and word prefix because fuzzy matching returns unrelated names. Theme import reserves a partial-result line to keep its footer in place.
+- Project icon popups portal into Settings dialogs to remain inside their focus trap and stacking context. System file pickers sit outside popups because opening them closes the popup.
+- Project identity refresh follows the store only while clean. Selecting a symbol removes an image because the sidebar gives images precedence.
+- Custom worktree creation commands stay personal because they name machine-local tools. Worktree mutation lists are invalidation signals; the panel re-reads its authoritative list from the server.
+- New-setting badges use the Settings device context and stay hidden outside it so navigation cannot announce unavailable controls.
+- Disabled subcontrols retain layout space so toggling them cannot resize dialogs or move neighboring rows.
+- Project setup's personal-only mode omits team setup commands but retains team teardown commands. Moving notes and todos between local and repository storage delegates entry migration to the server.
+- Model-picker Auto appears only for selections processed by routing. Routing categories and fallback selections require concrete models, and compact model triggers retain an accessible name when their visible name is hidden.
+- The phone's workspace tabs are device-local and keep at least one visible tab. A Settings page's plain title remains a screen-reader and focus target when the phone header already names it.
+- The floating Settings close button reserves clearance in the content scrollbar so scrollbar interaction remains reachable.
+
+### Why Jev has a dedicated page and not an OpenCode provider editor
+
+Jev answers OpenChamber classification requests and the server owns its selection and keys. A dedicated Gemini key enables Jev without enabling Gemini chat models.
+
+### Why settings links use text color and not the accent
+
+Underlining identifies links while the accent remains reserved for primary actions. Hover and focus strengthen the underline.
+
+### Why a custom voice is a Custom… item and not a combobox
+
+No combobox primitive exists. A Custom… item keeps blends like `af_bella+af_sky`, voice profiles and servers without a list working, beside a plain dropdown for everyone else.
+
+### Why the voice-list line wraps instead of truncating
+
+The line has a reserved one-line slot, so the common messages move nothing below it. It wraps because a phone has no tooltips and two of its messages are the fix itself (an environment variable, the address form); a longer message appears only after the user typed that address, below the field they typed into.

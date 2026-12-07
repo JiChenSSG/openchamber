@@ -12,7 +12,7 @@ const temporaryQuotaDataDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'openc
 process.env.OPENCHAMBER_DATA_DIR = temporaryQuotaDataDirectory;
 // Credentials come from the running OpenCode; serve a fixed list so the
 // providers treat themselves as configured and go straight to fetch.
-const key = (integrationID: string): CredentialEntry => ({ id: `cred_${integrationID}`, integrationID, label: 'default', active: true, value: { type: 'key', key: 'test-token' } });
+const key = (integrationID: string, label = 'default'): CredentialEntry => ({ id: `cred_${integrationID}`, integrationID, label, active: true, value: { type: 'key', key: 'test-token' } });
 const oauth = (integrationID: string, metadata?: { enterpriseUrl?: string }): CredentialEntry => ({
   id: `cred_${integrationID}`,
   integrationID,
@@ -116,6 +116,26 @@ const stubFetchFailing = (json: () => Promise<unknown>, init: MockResponseInit):
   globalThis.fetch = (async () => ({ json, ...init }) as unknown as Response) as typeof fetch;
 };
 
+describe('Google sign-ins', () => {
+  afterEach(() => configureOpenCodeCredentials({ list: async () => baseCredentialList() }));
+
+  test('never list or request quota from Google, whatever the sign-in', async () => {
+    configureOpenCodeCredentials({ list: async () => [{
+      id: 'cred_google', integrationID: 'google', label: 'gemini', active: true,
+      value: { type: 'oauth', methodID: 'gemini-cli', access: 'test-token', refresh: 'test-refresh', expires: Date.now() + 3_600_000 },
+    }] });
+    let requests = 0;
+    stubFetchReturning(async () => { requests++; throw new Error('Unexpected request'); });
+    const configured = await listConfiguredQuotaProviders();
+    assert.equal(configured.includes('google'), false);
+    assert.equal(configured.includes('antigravity'), false);
+    for (const providerId of ['google', 'antigravity']) {
+      assert.equal((await fetchQuotaForProvider(providerId)).configured, false);
+    }
+    assert.equal(requests, 0);
+  });
+});
+
 test('dispatches Charm Hyper through the generic quota API', async () => {
   stubFetchReturning(async () => Response.json({ balance: 100 }));
   const result = await fetchQuotaForProvider('hyper');
@@ -162,13 +182,26 @@ describe('OpenCode Go quota provider (VS Code parity)', () => {
       assert.equal(result.ok, true);
       assert.equal(new Headers(request?.headers).get('Authorization'), 'Bearer test-token');
       assert.equal(result.usage!.windows['5h']!.usedPercent, 25);
+      // The label the credential carries in OpenCode names the account the meters belong to.
+      assert.equal(result.accountLabel, 'default');
     });
 
-    test('reports an absent subscription on a 403', async () => {
+    test("names the account from the credential's label", async () => {
+      configureOpenCodeCredentials({ list: async () => [key('opencode-go', 'outlook')] });
+      stubFetchReturning(async () => mockResponse({ usage: { rolling: { percent: 25, resetsAt: '2026-08-12T12:00:00.000Z' } } }));
+
+      const result = await fetchQuotaForProvider('opencode-go');
+
+      assert.equal(result.ok, true);
+      assert.equal(result.accountLabel, 'outlook');
+    });
+
+    // A Zen-only key has no Go to report, so the card stays away (#6663).
+    test('reports Go as not configured on a 403', async () => {
       stubFetchReturning(async () => mockResponse({}, { ok: false, status: 403 }));
       const result = await fetchQuotaForProvider('opencode-go');
-      assert.equal(result.configured, true);
-      assert.equal(result.error, 'No active OpenCode Go subscription on the selected Console account');
+      assert.equal(result.configured, false);
+      assert.equal(result.error, 'Not configured');
     });
 
     test('names an expired key and the sign-in that replaces it', async () => {
@@ -177,6 +210,43 @@ describe('OpenCode Go quota provider (VS Code parity)', () => {
       assert.equal(result.configured, true);
       assert.equal(result.error, 'OpenCode Go key expired. Connect an OpenCode Console account on the OpenCode card in Providers.');
     });
+  });
+
+  // #6679: OpenCode sends Go requests with the Console card's key whenever its workspace has Go.
+  test('prefers a key on the Console integration over the OpenCode Go key, which stays the fallback', async () => {
+    configureOpenCodeCredentials({ list: async () => [key('opencode', 'console'), key('opencode-go', 'go')] });
+    try {
+      stubFetchReturning(async () => mockResponse({ usage: { rolling: { percent: 25, resetsAt: '2026-08-12T12:00:00.000Z' } } }));
+      assert.equal((await fetchQuotaForProvider('opencode-go')).accountLabel, 'console');
+
+      let reads = 0;
+      stubFetchReturning(async (url) => {
+        if (url.includes('/console/')) return mockResponse({}, { ok: false, status: 403 });
+        reads += 1;
+        return reads === 1
+          ? mockResponse({}, { ok: false, status: 403 })
+          : mockResponse({ usage: { rolling: { percent: 10, resetsAt: '2026-08-12T12:00:00.000Z' } } });
+      });
+      const fallback = await fetchQuotaForProvider('opencode-go');
+      assert.equal(fallback.ok, true);
+      assert.equal(fallback.accountLabel, 'go');
+      assert.equal(fallback.usage!.windows['5h']!.usedPercent, 10);
+
+      reads = 0;
+      stubFetchReturning(async (url) => {
+        if (url.includes('/console/')) return mockResponse({}, { ok: false, status: 403 });
+        reads += 1;
+        return reads === 1
+          ? mockResponse({}, { ok: false, status: 403 })
+          : mockResponse({ error: { type: 'authentication_error', code: 'api_key_expired' } }, { ok: false, status: 401 });
+      });
+      assert.equal((await fetchQuotaForProvider('opencode-go')).error, 'OpenCode Go key expired. Connect an OpenCode Console account on the OpenCode card in Providers.');
+
+      stubFetchReturning(async () => mockResponse({}, { ok: false, status: 503 }));
+      assert.equal((await fetchQuotaForProvider('opencode-go')).error, 'OpenCode Go usage API returned HTTP 503');
+    } finally {
+      configureOpenCodeCredentials({ list: async () => baseCredentialList() });
+    }
   });
 
   // #5278: the usage API floors its percent, so 17.657% came back as 17 while
@@ -279,6 +349,8 @@ describe('OpenCode Go quota provider — Console OAuth (VS Code parity)', () => 
     assert.equal(result.usage!.windows.monthly!.usedPercent, 50);
     assert.equal(result.usage!.windows.credits_balance!.valueLabel, '$12.34');
     assert.equal(result.usage!.windows.credits_balance!.usedPercent, null);
+    // The label the credential carries in OpenCode names the account the meters belong to.
+    assert.equal(result.accountLabel, 'default');
   });
 
   test('accepts a wrk_ workspace id from the Console sign-in', async () => {
@@ -355,8 +427,7 @@ describe('OpenCode Go quota provider — Console OAuth (VS Code parity)', () => 
   test('distinguishes an absent subscription from a temporary failure', async () => {
     globalThis.fetch = (async () => mockResponse({ product: 'free', access: { meters: {} } })) as typeof fetch;
     const absent = await fetchQuotaForProvider('opencode-go');
-    assert.equal(absent.configured, true);
-    assert.match(absent.error ?? '', /subscription/i);
+    assert.equal(absent.configured, false);
 
     globalThis.fetch = (async () => mockResponse({}, { ok: false, status: 502 })) as typeof fetch;
     const failed = await fetchQuotaForProvider('opencode-go');
@@ -367,8 +438,7 @@ describe('OpenCode Go quota provider — Console OAuth (VS Code parity)', () => 
   test('matches web errors for a missing product and normalizes epoch-second resets', async () => {
     stubFetchReturning(async () => mockResponse({ access: { meters: {} } }));
     const absent = await fetchQuotaForProvider('opencode-go');
-    assert.equal(absent.configured, true);
-    assert.match(absent.error ?? '', /subscription/i);
+    assert.equal(absent.configured, false);
 
     stubFetchReturning(async () => mockResponse({
       product: 'go',
@@ -392,8 +462,8 @@ describe('OpenCode Go quota provider — Console OAuth (VS Code parity)', () => 
       access: null,
     }));
     const ended = await fetchQuotaForProvider('opencode-go');
-    assert.equal(ended.configured, true);
-    assert.equal(ended.error, 'No active OpenCode Go subscription on the selected Console account');
+    assert.equal(ended.configured, false);
+    assert.equal(ended.error, 'Not configured');
 
     stubFetchReturning(async () => mockResponse({ product: 'go', access: { meters: {} } }));
     const emptyMeters = await fetchQuotaForProvider('opencode-go');
@@ -763,10 +833,13 @@ describe('OpenRouter quota provider (VS Code parity)', () => {
     assert.equal(new Headers(requestInit?.headers).get('Authorization'), 'Bearer test-token');
     assert.equal(new Headers(requestInit?.headers).get('Accept-Encoding'), 'identity');
     assert.ok(requestInit?.signal instanceof AbortSignal);
-    assert.deepEqual(Object.keys(result.usage!.windows), ['daily']);
+    assert.deepEqual(Object.keys(result.usage!.windows), ['daily', 'monthly_total', 'monthly_credits', 'monthly_byok']);
     assert.equal(result.usage!.windows.daily!.windowSeconds, 86400);
     assert.equal(result.usage!.windows.daily!.valueLabel, '$0.00 / $30.00');
     assert.ok(typeof result.usage!.windows.daily!.resetAt === 'number');
+    assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: null, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_credits!.value, { kind: 'spend', spent: 3.17561396, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_byok!.value, { kind: 'spend', spent: null, limit: null });
   });
 
   const withStubbedConfigFile = async (configJson: string, run: () => Promise<void>): Promise<void> => {
@@ -884,19 +957,161 @@ describe('OpenRouter quota provider (VS Code parity)', () => {
     assert.equal(requested.url, 'https://openrouter.ai/api/v1/key');
   });
 
-  test('maps an unlimited null-limit key to a monthly spent window', async () => {
+  test('maps an unlimited null-limit key to monthly total and category windows', async () => {
     stubFetchReturning(() => Promise.resolve(mockResponse({
-      data: { limit: null, limit_remaining: null, limit_reset: null, usage_monthly: 12.5, is_management_key: false },
+      data: { limit: null, limit_remaining: null, limit_reset: null, usage_monthly: 12.5, byok_usage_monthly: 5, is_management_key: false },
     })));
 
     const result = await fetchQuotaForProvider('openrouter');
 
     assert.equal(result.ok, true);
-    assert.deepEqual(Object.keys(result.usage!.windows), ['monthly']);
+    assert.deepEqual(Object.keys(result.usage!.windows), ['monthly_total', 'monthly_credits', 'monthly_byok']);
+    const total = result.usage!.windows.monthly_total!;
+    assert.equal(total.usedPercent, null);
+    assert.equal(total.windowSeconds, 30 * 86400);
+    assert.deepEqual(total.value, { kind: 'spend', spent: 17.5, limit: null });
+    assert.equal(total.valueLabel, undefined);
+    assert.ok(typeof total.resetAt === 'number');
+    assert.deepEqual(result.usage!.windows.monthly_credits!.value, { kind: 'spend', spent: 12.5, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_byok!.value, { kind: 'spend', spent: 5, limit: null });
+  });
+
+  test('shows a set cap as unknown beside the monthly rows when its remaining amount is unreadable', async () => {
+    stubFetchReturning(() => Promise.resolve(mockResponse({
+      data: { limit: 30, limit_remaining: null, limit_reset: 'monthly', usage_monthly: 5, byok_usage_monthly: 2, is_management_key: false },
+    })));
+
+    const result = await fetchQuotaForProvider('openrouter');
+
+    assert.equal(result.ok, true);
+    const cap = result.usage!.windows.monthly!;
+    assert.equal(cap.usedPercent, null);
+    assert.equal(cap.valueLabel, undefined);
+    assert.deepEqual(cap.value, { kind: 'spend', spent: null, limit: 30 });
+    assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: 7, limit: null });
+  });
+
+  test('treats a blank remaining amount as unreadable rather than a fully spent cap', async () => {
+    stubFetchReturning(() => Promise.resolve(mockResponse({
+      data: { limit: 30, limit_remaining: '  ', limit_reset: 'monthly', usage_monthly: 5, byok_usage_monthly: 2, is_management_key: false },
+    })));
+
+    const result = await fetchQuotaForProvider('openrouter');
+
+    assert.equal(result.ok, true);
     assert.equal(result.usage!.windows.monthly!.usedPercent, null);
-    assert.equal(result.usage!.windows.monthly!.windowSeconds, 30 * 86400);
-    assert.equal(result.usage!.windows.monthly!.valueLabel, '$12.50 spent');
-    assert.ok(typeof result.usage!.windows.monthly!.resetAt === 'number');
+    assert.deepEqual(result.usage!.windows.monthly!.value, { kind: 'spend', spent: null, limit: 30 });
+  });
+
+  test('sums the captured monthly counters before display rounding', async () => {
+    stubFetchReturning(() => Promise.resolve(mockResponse({
+      data: {
+        usage_monthly: 14.297788398,
+        byok_usage_monthly: 212.345956722,
+        limit: null,
+        limit_remaining: null,
+        limit_reset: null,
+        include_byok_in_limit: false,
+        is_management_key: false,
+      },
+    })));
+
+    const result = await fetchQuotaForProvider('openrouter');
+
+    assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: 226.64374512, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_credits!.value, { kind: 'spend', spent: 14.297788398, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_byok!.value, { kind: 'spend', spent: 212.345956722, limit: null });
+  });
+
+  test('hides exact-zero categories while the zero total stays visible', async () => {
+    stubFetchReturning(() => Promise.resolve(mockResponse({
+      data: { usage_monthly: 0, byok_usage_monthly: 0, limit: null, limit_remaining: null, limit_reset: null },
+    })));
+
+    const result = await fetchQuotaForProvider('openrouter');
+
+    assert.deepEqual(Object.keys(result.usage!.windows), ['monthly_total']);
+    assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: 0, limit: null });
+  });
+
+  for (const [label, counters, credits, byok] of [
+    ['BYOK', { usage_monthly: 4, byok_usage_monthly: 'nope' }, 4, null],
+    ['Credits', { usage_monthly: null, byok_usage_monthly: 7 }, null, 7],
+    ['blank BYOK', { usage_monthly: 4, byok_usage_monthly: ' ' }, 4, null],
+    ['blank Credits', { usage_monthly: '', byok_usage_monthly: 7 }, null, 7],
+  ] as const) {
+    test(`keeps a valid category and marks an unreadable ${label} amount unknown`, async () => {
+      stubFetchReturning(() => Promise.resolve(mockResponse({
+        data: { ...counters, limit: null, limit_remaining: null, limit_reset: null },
+      })));
+
+      const result = await fetchQuotaForProvider('openrouter');
+
+      assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: null, limit: null });
+      assert.deepEqual(result.usage!.windows.monthly_credits!.value, { kind: 'spend', spent: credits, limit: null });
+      assert.deepEqual(result.usage!.windows.monthly_byok!.value, { kind: 'spend', spent: byok, limit: null });
+    });
+  }
+
+  for (const [includeByok, limitRemaining, capUsed] of [[false, 25, 5], [true, -75, 105]] as const) {
+    test(`keeps cap usage at limit minus remaining when include_byok_in_limit is ${includeByok}`, async () => {
+      stubFetchReturning(() => Promise.resolve(mockResponse({
+        data: {
+          limit: 30,
+          limit_remaining: limitRemaining,
+          limit_reset: 'monthly',
+          include_byok_in_limit: includeByok,
+          usage_monthly: 5,
+          byok_usage_monthly: 100,
+        },
+      })));
+
+      const result = await fetchQuotaForProvider('openrouter');
+      const cap = result.usage!.windows.monthly!;
+
+      assert.equal(cap.valueLabel, `$${capUsed.toFixed(2)} / $30.00`);
+      assert.equal(cap.usedPercent, Math.min(100, (capUsed / 30) * 100));
+      assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: 105, limit: null });
+    });
+  }
+
+  test('keeps usable monthly counters when the cap is malformed', async () => {
+    stubFetchReturning(() => Promise.resolve(mockResponse({
+      data: { limit: 30, limit_remaining: null, usage_monthly: 5, byok_usage_monthly: 2 },
+    })));
+
+    const result = await fetchQuotaForProvider('openrouter');
+
+    assert.equal(result.ok, true);
+    assert.equal(result.usage!.windows.monthly, undefined);
+    assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: 7, limit: null });
+  });
+
+  test('keeps a usable cap and shows both monthly counters unknown', async () => {
+    stubFetchReturning(() => Promise.resolve(mockResponse({
+      data: { limit: 30, limit_remaining: 25, limit_reset: 'monthly', usage_monthly: 'bad', byok_usage_monthly: -1 },
+    })));
+
+    const result = await fetchQuotaForProvider('openrouter');
+
+    assert.deepEqual(Object.keys(result.usage!.windows), ['monthly', 'monthly_total', 'monthly_credits', 'monthly_byok']);
+    assert.equal(result.usage!.windows.monthly!.valueLabel, '$5.00 / $30.00');
+    assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: null, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_credits!.value, { kind: 'spend', spent: null, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_byok!.value, { kind: 'spend', spent: null, limit: null });
+  });
+
+  test('keeps a usable cap when both monthly counters are missing', async () => {
+    stubFetchReturning(() => Promise.resolve(mockResponse({
+      data: { limit: 30, limit_remaining: 25, limit_reset: 'monthly' },
+    })));
+
+    const result = await fetchQuotaForProvider('openrouter');
+
+    assert.deepEqual(Object.keys(result.usage!.windows), ['monthly', 'monthly_total', 'monthly_credits', 'monthly_byok']);
+    assert.deepEqual(result.usage!.windows.monthly_total!.value, { kind: 'spend', spent: null, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_credits!.value, { kind: 'spend', spent: null, limit: null });
+    assert.deepEqual(result.usage!.windows.monthly_byok!.value, { kind: 'spend', spent: null, limit: null });
   });
 
   test('maps a lifetime cap to a key_limit window without reset metadata', async () => {
@@ -910,6 +1125,7 @@ describe('OpenRouter quota provider (VS Code parity)', () => {
     assert.ok(window);
     assert.equal(window!.windowSeconds, null);
     assert.equal(window!.resetAt, null);
+    assert.ok(result.usage!.windows.monthly_total);
   });
 
   test('maps an unrecognized reset period to a key_limit window', async () => {
@@ -922,6 +1138,7 @@ describe('OpenRouter quota provider (VS Code parity)', () => {
     assert.ok(result.usage!.windows.key_limit);
     assert.equal(result.usage!.windows.key_limit!.windowSeconds, null);
     assert.equal(result.usage!.windows.key_limit!.resetAt, null);
+    assert.ok(result.usage!.windows.monthly_total);
   });
 
   test('clamps percent at 100 while leaving the money label unclamped', async () => {
@@ -947,6 +1164,7 @@ describe('OpenRouter quota provider (VS Code parity)', () => {
     assert.ok(window);
     assert.equal(window!.windowSeconds, 604800);
     assert.equal(new Date(window!.resetAt!).getUTCDay(), 1);
+    assert.ok(result.usage!.windows.monthly_total);
   });
 
   test('rejects management keys with an inference-key error', async () => {
@@ -1149,10 +1367,11 @@ describe('Codex quota provider (VS Code parity)', () => {
   });
 
   for (const { balance, unlimited, expected } of [
-    { balance: 62500, unlimited: false, expected: '62500' },
-    { balance: '62500.00', unlimited: false, expected: '62500' },
-    { balance: 12.3456, unlimited: false, expected: '12.3456' },
-    { balance: '12.3456', unlimited: false, expected: '12.3456' },
+    { balance: 62500, unlimited: false, expected: '62,500' },
+    { balance: '62500.00', unlimited: false, expected: '62,500' },
+    { balance: 12.3456, unlimited: false, expected: '12.3' },
+    { balance: '12.3456', unlimited: false, expected: '12.3' },
+    { balance: 38538.5254395, unlimited: false, expected: '38,538.5' },
     { balance: 0, unlimited: false, expected: '0' },
     { balance: null, unlimited: true, expected: 'Unlimited' },
     { balance: 62500, unlimited: true, expected: 'Unlimited' },
@@ -1183,6 +1402,33 @@ describe('Codex quota provider (VS Code parity)', () => {
     globalThis.fetch = async () => new Response('unauthorized', { status: 401 });
     const expired = await fetchQuotaForProvider('codex');
     assert.equal(expired.error, 'Session expired \u2014 please re-authenticate with OpenAI');
+  });
+
+  // Usage is read-only: renewing here would race OpenCode's own refresh for the rotating refresh token.
+  test('reports an expired stored login without trying to renew it', async () => {
+    const expiredLogin: CredentialEntry = {
+      id: 'cred_openai',
+      integrationID: 'openai',
+      label: 'default',
+      active: true,
+      value: { type: 'oauth', methodID: 'chatgpt', access: 'test-token', refresh: 'test-refresh', expires: Date.now() - 60_000 },
+    };
+    configureOpenCodeCredentials({ list: async () => [expiredLogin] });
+    const requested: string[] = [];
+    globalThis.fetch = async (url) => {
+      requested.push(String(url));
+      return new Response('unauthorized', { status: 401 });
+    };
+
+    try {
+      const result = await fetchQuotaForProvider('codex');
+
+      assert.equal(result.ok, false);
+      assert.equal(result.error, 'OpenAI access token expired. Send a Codex message to renew it, or sign in again.');
+      assert.deepEqual(requested, ['https://chatgpt.com/backend-api/wham/usage']);
+    } finally {
+      configureOpenCodeCredentials({ list: async () => baseCredentialList() });
+    }
   });
 
   describe('through the Codex CLI sign-in', () => {
@@ -1284,6 +1530,89 @@ describe('Codex quota provider (VS Code parity)', () => {
     assert.equal(result.ok, true);
     assert.equal(result.usage!.windows.credits!.usedPercent, 36);
     assert.equal(result.usage!.windows.credits!.valueLabel, '2675 / 7500 used');
+  });
+
+  for (const unit of ['usd', 'credits', undefined]) {
+    test(`formats the individual allowance for unit ${unit}`, async () => {
+      stubFetchReturning(() => Promise.resolve(mockResponse({
+        spend_control: { individual_limit: { unit, used: '8.104', limit: '150', used_percent: 5 } },
+      })));
+
+      const result = await fetchQuotaForProvider('codex');
+      const key = unit === 'usd' ? 'usage' : 'credits';
+
+      assert.equal(result.usage!.windows[key]!.valueLabel, unit === 'usd' ? '$8.10 / $150.00' : '8 / 150 used');
+      assert.equal(result.usage!.windows[key]!.usedPercent, 5);
+      assert.deepEqual(Object.keys(result.usage!.windows), [key]);
+    });
+  }
+
+  // An `openai` API key cannot be used for the Codex usage endpoint, but its
+  // entry in the store exists and used to hide the OAuth sign-in beside it.
+  describe('with an openai API key and a Codex OAuth sign-in in the same store', () => {
+    const oauthOn = (integrationID: string, access: string): CredentialEntry => ({
+      id: `cred_${integrationID}`,
+      integrationID,
+      label: 'default',
+      active: true,
+      value: { type: 'oauth', methodID: 'chatgpt', access, refresh: `${integrationID}-refresh`, expires: Date.now() + 3_600_000 },
+    });
+    const apiKeyOnly = () => configureOpenCodeCredentials({ list: async () => [key('openai')] });
+
+    afterEach(() => configureOpenCodeCredentials({ list: async () => baseCredentialList() }));
+
+    test('lists Codex as configured instead of hiding it behind the API key', async () => {
+      configureOpenCodeCredentials({ list: async () => [key('openai'), oauthOn('codex', 'codex-oauth-token')] });
+
+      const configured = await listConfiguredQuotaProviders();
+
+      assert.equal(configured.includes('codex'), true);
+    });
+
+    test('sends the OAuth token, not the API key, to the usage endpoint', async () => {
+      configureOpenCodeCredentials({ list: async () => [key('openai'), oauthOn('codex', 'codex-oauth-token')] });
+      const authorizations: string[] = [];
+      stubFetchReturning(async (_url, init) => {
+        authorizations.push(new Headers(init?.headers).get('authorization') ?? '');
+        return Response.json({ rate_limit: null });
+      });
+
+      const result = await fetchQuotaForProvider('codex');
+
+      assert.equal(result.ok, true);
+      assert.deepEqual(authorizations, ['Bearer codex-oauth-token']);
+    });
+
+    test('reads the chatgpt alias when codex is absent', async () => {
+      configureOpenCodeCredentials({ list: async () => [key('openai'), oauthOn('chatgpt', 'chatgpt-oauth-token')] });
+      const authorizations: string[] = [];
+      stubFetchReturning(async (_url, init) => {
+        authorizations.push(new Headers(init?.headers).get('authorization') ?? '');
+        return Response.json({ rate_limit: null });
+      });
+
+      const result = await fetchQuotaForProvider('codex');
+
+      assert.equal(result.ok, true);
+      assert.deepEqual(authorizations, ['Bearer chatgpt-oauth-token']);
+    });
+
+    test('still reports an API-key-only store as not configured, without a request', async () => {
+      apiKeyOnly();
+      let requests = 0;
+      stubFetchReturning(async () => {
+        requests += 1;
+        return Response.json({ rate_limit: null });
+      });
+
+      const configured = await listConfiguredQuotaProviders();
+      const result = await fetchQuotaForProvider('codex');
+
+      assert.equal(configured.includes('codex'), false);
+      assert.equal(result.configured, false);
+      assert.equal(result.error, 'Not configured');
+      assert.equal(requests, 0);
+    });
   });
 });
 
@@ -1400,6 +1729,7 @@ describe('GitHub Copilot quota provider (VS Code parity)', () => {
     assert.equal(result.ok, true);
     assert.ok(Math.abs(result.usage!.windows.premium_interactions!.usedPercent! - 34.86916666666666) < 1e-9);
     assert.equal(result.usage!.windows.premium_interactions!.valueLabel, '20,921.5 / 60,000 used');
+    assert.deepEqual(result.usage!.windows.premium_interactions!.credits, { used: 20921.5, limit: 60000 });
   });
 
   test('keeps the fractional credit rather than rounding it away', async () => {
@@ -1655,6 +1985,134 @@ describe('Claude quota provider (VS Code parity)', () => {
   });
 });
 
+// Settles only when the request's deadline fires. Node 18 (VS Code 1.85) rejects with a generic
+// AbortError rather than the signal's TimeoutError reason, so the stubs do the same.
+const untilAborted = (signal?: AbortSignal | null) => new Promise<never>((_resolve, reject) => {
+  signal?.addEventListener('abort', () => reject(new DOMException('The operation was aborted.', 'AbortError')));
+});
+
+// Headers arrive, then the body never does.
+const stalledBody = (status: number, signal?: AbortSignal | null) => ({
+  ok: status === 200,
+  status,
+  headers: new Headers(),
+  json: () => untilAborted(signal),
+});
+
+describe('Claude and Codex usage requests (VS Code parity)', () => {
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  const requestedTimeouts: number[] = [];
+
+  beforeEach(() => {
+    requestedTimeouts.length = 0;
+    AbortSignal.timeout = (milliseconds: number) => {
+      requestedTimeouts.push(milliseconds);
+      return realTimeout(5);
+    };
+    // A usage endpoint that never answers: the request settles only when its signal aborts.
+    stubFetchReturning((_url, init) => new Promise((_resolve, reject) => {
+      const signal = init?.signal;
+      if (!signal) return;
+      signal.addEventListener('abort', () => reject(signal.reason));
+    }));
+  });
+
+  afterEach(() => {
+    AbortSignal.timeout = realTimeout;
+    configureOpenCodeCredentials({ list: async () => baseCredentialList() });
+  });
+
+  for (const providerId of ['claude', 'codex']) {
+    test(`gives up on a ${providerId} usage request that is never answered`, async () => {
+      // A Claude credential of its own, so an earlier test's rate-limit cooldown does not answer instead.
+      configureOpenCodeCredentials({
+        list: async () => [
+          ...baseCredentialList().filter((entry) => entry.integrationID !== 'anthropic'),
+          { ...oauth('anthropic'), value: { type: 'oauth', methodID: 'test', access: 'timeout-token', refresh: 'timeout-refresh', expires: 0 } },
+        ],
+      });
+
+      const result = await fetchQuotaForProvider(providerId);
+
+      assert.deepEqual(requestedTimeouts, [15_000]);
+      assert.equal(result.ok, false);
+      assert.equal(result.error, 'Request timed out');
+    });
+
+    test(`reports a ${providerId} body that stalls after headers as a timeout on Node 18`, async () => {
+      configureOpenCodeCredentials({
+        list: async () => [
+          ...baseCredentialList().filter((entry) => entry.integrationID !== 'anthropic'),
+          { ...oauth('anthropic'), value: { type: 'oauth', methodID: 'test', access: 'stall-token', refresh: 'stall-refresh', expires: 0 } },
+        ],
+      });
+      stubFetchReturning(async (_url, init) => stalledBody(200, init?.signal));
+
+      const result = await fetchQuotaForProvider(providerId);
+
+      assert.equal(result.ok, false);
+      assert.equal(result.error, 'Request timed out');
+    });
+  }
+
+  describe('Codex sign-in refused by access enforcement', () => {
+    const REFUSED = { error: { type: 'rejected_by_access_enforcement', code: 'no_matching_rule' } };
+    let codexHome: string;
+
+    beforeEach(() => {
+      codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+      process.env.CODEX_HOME = codexHome;
+      fs.writeFileSync(
+        path.join(codexHome, 'auth.json'),
+        JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'cli-token', refresh_token: 'cli-refresh', account_id: 'acct_cli' } }),
+      );
+    });
+
+    afterEach(() => {
+      delete process.env.CODEX_HOME;
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    });
+
+    test('reports a 401 whose body never arrives as a timeout, not an expired session', async () => {
+      stubFetchReturning(async (_url, init) => stalledBody(401, init?.signal));
+
+      const result = await fetchQuotaForProvider('codex');
+
+      assert.equal(result.error, 'Request timed out');
+    });
+
+    for (const [when, stall] of [
+      ['before headers', (signal?: AbortSignal | null) => untilAborted(signal)],
+      ['after headers', (signal?: AbortSignal | null) => Promise.resolve(stalledBody(200, signal))],
+    ] as const) {
+      test(`reports a CLI request that stalls ${when} as a timeout`, async () => {
+        stubFetchReturning(async (_url, init) => new Headers(init?.headers).get('authorization') === 'Bearer cli-token'
+          ? stall(init?.signal)
+          : Response.json(REFUSED, { status: 401 }));
+
+        const result = await fetchQuotaForProvider('codex');
+
+        assert.equal(result.error, 'Request timed out');
+      });
+    }
+
+    test('keeps the usage-page guidance when the CLI account ID is not a valid header', async () => {
+      fs.writeFileSync(
+        path.join(codexHome, 'auth.json'),
+        JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'cli-token', refresh_token: 'cli-refresh', account_id: 'acct\nbad' } }),
+      );
+      stubFetchReturning(async (_url, init) => {
+        const headers = new Headers(init?.headers);
+        return Response.json(REFUSED, { status: headers.get('authorization') === 'Bearer cli-token' ? 403 : 401 });
+      });
+
+      const result = await fetchQuotaForProvider('codex');
+
+      assert.match(result.error ?? '', /chatgpt\.com\/settings\/usage/);
+    });
+  });
+});
+
 describe('Z.ai quota provider (VS Code parity)', () => {
   test('surfaces 5-hour, weekly, and MCP quota windows', async () => {
     stubFetchReturning(() => Promise.resolve(mockResponse({
@@ -1711,6 +2169,7 @@ describe('Z.ai quota provider (VS Code parity)', () => {
     assert.equal(windows['5h']!.windowSeconds, 5 * 60 * 60);
     assert.equal(windows['5h']!.resetAt, 1787257978907);
     assert.equal(windows['5h']!.valueLabel, '65 / 12k credits');
+    assert.deepEqual(windows['5h']!.credits, { used: 65, limit: 12000, remaining: 11934 });
     assert.equal(windows.weekly!.usedPercent, 1);
     assert.equal(windows.weekly!.windowSeconds, 7 * 24 * 60 * 60);
     assert.equal(windows.weekly!.resetAt, 1787844668997);
@@ -1980,6 +2439,7 @@ describe('Zhipu AI Coding Plan quota provider (VS Code parity)', () => {
     assert.equal(windows.weekly!.windowSeconds, 7 * 24 * 60 * 60);
     assert.equal(windows.weekly!.resetAt, 1798425600000);
     assert.equal(windows.weekly!.valueLabel, '6k / 10k credits');
+    assert.deepEqual(windows.weekly!.credits, { used: 6000, limit: 10000, remaining: 4000 });
     assert.equal(windows['MCP Tools']!.usedPercent, 5);
     assert.equal(windows['MCP Tools']!.windowSeconds, 30 * 24 * 60 * 60);
   });
@@ -2533,6 +2993,51 @@ describe('Cursor quota provider (VS Code parity)', () => {
     ]);
     assert.equal(result.usage!.windows.billing_cycle!.usedPercent, 42);
   });
+
+  test('reads the dashboard individual allowance when Enterprise request limits are null', async () => {
+    const payload = Buffer.from(JSON.stringify({ sub: 'auth0|user_test' })).toString('base64url');
+    fs.writeFileSync(cursorCredentialPath, JSON.stringify({ accessToken: `header.${payload}.signature` }));
+    routeCursorApi({
+      ...enterpriseRoutes,
+      'auth/usage': { body: { 'gpt-4': { numRequests: 90, maxRequestUsage: null } } },
+      'usage-summary': { body: {
+        billingCycleEnd: '2026-12-01T00:00:00.000Z',
+        individualUsage: { overall: { enabled: true, used: 1234, limit: 15000 } },
+      } },
+    });
+
+    const result = await fetchQuotaForProvider('cursor');
+
+    assert.equal(result.ok, true);
+    assert.equal(result.usage!.windows.billing_cycle!.valueLabel, '$12.34 / $150.00');
+    assert.equal(result.usage!.windows.billing_cycle!.resetAt, Date.parse('2026-12-01T00:00:00.000Z'));
+    assert.equal(result.usage!.windows.on_demand, undefined);
+  });
+
+  for (const used of ['', '   ']) {
+    test(`does not turn a blank dashboard used into zero spend: ${JSON.stringify(used)}`, async () => {
+      const payload = Buffer.from(JSON.stringify({ sub: 'auth0|user_test' })).toString('base64url');
+      fs.writeFileSync(cursorCredentialPath, JSON.stringify({ accessToken: `header.${payload}.signature` }));
+      const blankSummary = { body: { billingCycleEnd: '2026-12-01T00:00:00.000Z', individualUsage: { overall: { enabled: true, used, limit: 15000 } } } };
+      const nullRequestLimits = { body: { 'gpt-4': { numRequests: 90, maxRequestUsage: null } } };
+
+      routeCursorApi({ ...enterpriseRoutes, 'auth/usage': nullRequestLimits, 'usage-summary': blankSummary });
+      const withoutSpend = await fetchQuotaForProvider('cursor');
+      assert.equal(withoutSpend.ok, false);
+      assert.equal(withoutSpend.error, 'No active Cursor subscription');
+
+      routeCursorApi({
+        ...enterpriseRoutes,
+        'auth/usage': nullRequestLimits,
+        'usage-summary': blankSummary,
+        GetTeamSpend: { body: { teamMemberSpend: [{ userId: 424242, spendCents: 672 }] } },
+      });
+      const withSpend = await fetchQuotaForProvider('cursor');
+      assert.equal(withSpend.ok, true);
+      assert.equal(withSpend.usage!.windows.billing_cycle, undefined);
+      assert.equal(withSpend.usage!.windows.on_demand!.valueLabel, '$6.72 / $250.00');
+    });
+  }
 
   test('falls back to auth/usage and team-scoped GetHardLimit for enterprise accounts', async () => {
     let hardLimitBody = '';

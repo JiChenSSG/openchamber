@@ -9,9 +9,9 @@ import {
   toggleProjectsCaption,
 } from '@/components/session/sidebar/projects/sessionProjectListActions';
 import { SessionSidebarRows } from '@/components/session/sidebar/SessionSidebarRows';
+import { SessionSidebarDateHeading } from '@/components/session/sidebar/sessionSidebarHeaderPresentation';
 import type { SessionSidebarRow } from '@/components/session/sidebar/sessionSidebarRowModel';
 import { isGroupWork } from '@/components/session/sidebar/works/sidebarWorks';
-import type { SessionNode } from '@/components/session/sidebar/types';
 import { useI18n } from '@/lib/i18n';
 import { useUIStore } from '@/stores/useUIStore';
 import { useSessionUIStore } from '@/sync/session-ui-store';
@@ -22,47 +22,14 @@ import { MobileDraftRow, MobileRunRow, MobileWorktreeRow } from './MobileWorkRow
 import { MOBILE_TREE_GEOMETRY } from './mobileSidebarGeometry';
 import { useMobileSidebarActions, useMobileSidebarRowsStore } from './mobileSidebarState';
 import { MobileShowControl } from './mobileRowParts';
+import { findCurrentRowIndex } from './mobileCurrentRow';
+import { MobileSidebarFocusChip } from './MobileSidebarFocusChip';
 import { ScrollableOverlay } from '@/components/ui/ScrollableOverlay';
 import { SidebarConversationRow, SidebarSearchArchivedCaption, SidebarSearchShowMore, SidebarSearchMore } from '@/components/session/sidebar/SidebarConversationRow';
 
-// Rows that line up with gutterless two-line rows start this far in.
 const FLAT_TEXT_INSET_PX = 12;
 const NO_FIRST_VISIBLE = (): void => undefined;
 
-const nodeHolds = (nodes: readonly SessionNode[], sessionId: string): boolean => nodes.some((node) => (
-  node.session.id === sessionId || nodeHolds(node.children, sessionId)
-));
-
-/**
- * The row that shows where the user is: the open run's, the open session's
- * (or its folded work's), else the active project's header.
- */
-const findCurrentRowIndex = (
-  rows: readonly SessionSidebarRow[],
-  current: { sessionId: string | null; runKey: string | null; projectId: string | null },
-): number => {
-  const { sessionId, runKey, projectId } = current;
-  if (runKey) {
-    const index = rows.findIndex((row) => row.kind === 'run' && row.run.key === runKey);
-    if (index >= 0) return index;
-  }
-  if (sessionId) {
-    const index = rows.findIndex((row) => (
-      (row.kind === 'session' && row.node.session.id === sessionId)
-      || (row.kind === 'run' && row.run.memberIds.includes(sessionId))
-      || (row.kind === 'group-header' && nodeHolds(row.group.sessions, sessionId))
-    ));
-    if (index >= 0) return index;
-  }
-  return projectId ? rows.findIndex((row) => row.kind === 'project-header' && row.section.project.id === projectId) : -1;
-};
-
-/**
- * The phone's session list: the desktop's row model, drawn with the phone's
- * rows. Works, zones, folders and drafts are the desktop's; what a pointer
- * does on hover or with a right click, a thumb does with a swipe. Rows are
- * virtualized in the list's own scroller, as on the desktop.
- */
 export const MobileSessionList: React.FC<SessionProjectListProps> = ({ model, view, actions }) => {
   const { t } = useI18n();
   const phone = useMobileSidebarActions();
@@ -71,22 +38,16 @@ export const MobileSessionList: React.FC<SessionProjectListProps> = ({ model, vi
   const [scrollElement, setScrollElement] = React.useState<HTMLElement | null>(null);
   const rows = model.rowModel.rows;
 
-  // A row that left the list takes its swipe and rename with it: a hidden
-  // revealed row would swallow the next tap on a header and the drawer's
-  // closing swipe.
   React.useEffect(() => {
     useMobileSidebarRowsStore.getState().forgetUnlisted((key) => model.rowModel.rowIndexByKey.has(key));
   }, [model.rowModel.rowIndexByKey]);
 
-  // The row being renamed stays mounted while it scrolls out of view.
   const renamingKey = useMobileSidebarRowsStore((state) => state.renamingKey);
   const pinnedRowIndexes = React.useMemo(() => {
     const index = renamingKey ? model.rowModel.rowIndexByKey.get(renamingKey) : undefined;
     return new Set(index === undefined ? [] : [index]);
   }, [model.rowModel.rowIndexByKey, renamingKey]);
 
-  // Each time the drawer opens, the row of what is on screen comes into view:
-  // the list keeps its scroll between opens.
   const [scrollRequest, setScrollRequest] = React.useState<{ index: number; id: number } | null>(null);
   const rowsRef = React.useRef(rows);
   rowsRef.current = rows;
@@ -98,7 +59,6 @@ export const MobileSessionList: React.FC<SessionProjectListProps> = ({ model, vi
       projectId: model.groupProps.activeProjectId,
     });
     if (index >= 0) setScrollRequest({ index, id: phone.openId });
-    // Once per opening: the rows changing while it is open must not scroll it.
     // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [phone.openId]);
 
@@ -108,6 +68,8 @@ export const MobileSessionList: React.FC<SessionProjectListProps> = ({ model, vi
         return <MobileZoneHeader row={row} onToggle={() => toggleActivityZone(row, { model, actions })} />;
       case 'caption':
         return <MobileProjectsCaption row={row} onToggle={() => toggleProjectsCaption(row, { model })} />;
+      case 'date-header':
+        return <SessionSidebarDateHeading day={row.day} inset={row.detailed ? geometry.detailedLeft(0) : geometry.textLeft(0)} className="pt-2 pb-1" />;
       case 'project-header': {
         const project = row.section.project;
         return <MobileProjectHeader
@@ -119,6 +81,11 @@ export const MobileSessionList: React.FC<SessionProjectListProps> = ({ model, vi
           onNewSession={() => {
             actions.setActiveProjectIdOnly(project.id);
             actions.openNewSessionDraft({ selectedProjectId: project.id, directoryOverride: project.normalizedPath });
+            phone.close();
+          }}
+          onNewLead={() => {
+            actions.setActiveProjectIdOnly(project.id);
+            actions.openNewSessionDraft({ selectedProjectId: project.id, directoryOverride: project.normalizedPath, lead: true });
             phone.close();
           }}
           onRemove={() => actions.removeProject(project.id)}
@@ -163,25 +130,25 @@ export const MobileSessionList: React.FC<SessionProjectListProps> = ({ model, vi
         if (row.emptyKind === 'sidebar') return model.emptyState;
         if (row.emptyKind === 'search') return model.searchEmptyState;
         return <div className="py-1 typography-micro text-muted-foreground" style={{ paddingInlineStart: geometry.textLeft(row.depth ?? 0) }}>
-          {row.emptyKind === 'section' ? t('sessions.sidebar.sections.empty') : t('sessions.sidebar.group.empty.noArchivedSessions')}
+          {row.emptyKind === 'section' ? t('sessions.sidebar.sections.empty') : row.emptyKind === 'section-loading' ? t('sessions.sidebar.group.empty.loadingSessions') : row.emptyKind === 'section-failed' ? t('sessions.sidebar.group.empty.loadFailed') : t('sessions.sidebar.group.empty.noArchivedSessions')}
         </div>;
     }
   }, [actions, childStores, geometry, model, phone, t, view.homeDirectory]);
 
   return (
-    // Inset from the screen's edges by the drawer's one gutter (12px, as the
-    // header's buttons, the search field and the footer): rows are rounded
-    // tiles, not bands across the screen.
-    <ScrollableOverlay ref={setScrollElement} outerClassName="min-h-0 flex-1" className="px-3 pb-4 [overflow-anchor:none]" useScrollShadow disableHorizontal>
-      <SessionSidebarRows
-        model={model.rowModel}
-        scrollElement={scrollElement}
-        pinnedRowIndexes={pinnedRowIndexes}
-        renderRow={renderRow}
-        onFirstVisibleIndexChange={NO_FIRST_VISIBLE}
-        guideSlotStartPx={geometry.base}
-        scrollRequest={scrollRequest}
-      />
-    </ScrollableOverlay>
+    <>
+      <MobileSidebarFocusChip />
+      <ScrollableOverlay ref={setScrollElement} outerClassName="min-h-0 flex-1" className="px-3 pb-4 [overflow-anchor:none]" useScrollShadow disableHorizontal>
+        <SessionSidebarRows
+          model={model.rowModel}
+          scrollElement={scrollElement}
+          pinnedRowIndexes={pinnedRowIndexes}
+          renderRow={renderRow}
+          onFirstVisibleIndexChange={NO_FIRST_VISIBLE}
+          guideSlotStartPx={geometry.base}
+          scrollRequest={scrollRequest}
+        />
+      </ScrollableOverlay>
+    </>
   );
 };

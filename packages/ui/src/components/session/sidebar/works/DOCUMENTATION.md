@@ -11,6 +11,12 @@ view, In work, Drafts, Folders with worktrees) describes how they are laid out.
    registered project work, directly or through its top-level session),
   and where a worktree's archived sessions hold it in that order
   (`buildWorktreeArchiveAnchors`), so archiving does not move a worktree.
+  By project and custom time sections (`anchors`) take the gaps between root
+  sessions, and worktrees in the same gap keep the project's order. The list
+  by time (`timelineAnchors`) takes the gaps between top-level rows, so a
+  subagent shown at the top level because its parent is not loaded counts as
+  one and a nested one does not, and worktrees in the same gap keep the order
+  of their archived sessions, newest first.
   A work is a linked worktree's or an isolated space's group (`isGroupWork`:
   not the root, not an archive) with every session in it, or a root session of
   the project root with what nests under it. Work keys are
@@ -18,8 +24,10 @@ view, In work, Drafts, Folders with worktrees) describes how they are laid out.
   model already uses, so collapse state is shared) and `session:<id>` for a
   session. `worktreeFolderMemberId` is a worktree's or a space's member id in
   a root folder.
-- `workActions.ts`: the session a click opens (`pickWorkSessionToOpen`: past
-  reviews and forks, newest first), Track, and Done on a worktree work
+- `workActions.ts`: the session a click opens (`findWorkLead`, the work's lead
+  anywhere in its tree, because a folded row hides it and the lead is where
+  the work is steered; else `pickLatestWorkSession`: past reviews and forks,
+  newest first, also Track's target), Track, and Done on a worktree work
   (`finishWorktreeWork`: sessions done, the work left, and with `archive` the
   worktree archived with its sessions) or a space work (`finishSpaceWork`:
   sessions done, the work left and the space stopped unless an agent still
@@ -39,6 +47,18 @@ view, In work, Drafts, Folders with worktrees) describes how they are laid out.
 
 Invariants:
 
+- Draft restoration cites every attachment in its text because sending includes
+  only cited files. Server attachments can arrive later; they apply only while
+  that same draft is still open, and a failed download leaves other files usable.
+- A session or worktree keeps a folder membership only for display under that
+  folder's own project. Adding a nested directory as a project leaves old stored
+  membership intact without displaying the work under its former project.
+- Bulk Done captures works before writes can remove them from In work. A runtime
+  change, including switching away and back, stops queued writes and suppresses
+  results for the new runtime; a failed session never blocks unrelated successes.
+- Done leaves a work before optional worktree archival, because archival cannot
+  remove the checkout still on screen. Busy or unreadable activity keeps the
+  worktree after its sessions leave In work.
 - Display lineage belongs to `lib/sessionWorkLineage.ts`. Archive, delete and
   restore follow OpenCode's `parentID` plus linked reviews. Forks and promoted
   `/btw` conversations remain independent; move also carries the rendered tree.

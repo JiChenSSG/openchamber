@@ -20,7 +20,7 @@ import {
   type SwitcherItem,
 } from '@/components/session/sidebar/shell/useSwitcherItems';
 import { useUIStore } from '@/stores/useUIStore';
-import { refreshGlobalSessions, resolveGlobalSessionDirectory } from '@/stores/useGlobalSessionsStore';
+import { refreshGlobalSessions, refreshRecentGlobalSessions, resolveGlobalSessionDirectory } from '@/stores/useGlobalSessionsStore';
 import { formatSessionCompactDateLabel } from './sidebar/utils';
 import type { SessionNode } from './sidebar/types';
 import { useI18n } from '@/lib/i18n';
@@ -38,6 +38,7 @@ type SessionSwitcherDropdownProps = {
   variant?: SwitcherVariant;
   scopeProjectId?: string | null;
   align?: 'start' | 'center' | 'end';
+  recentOnly?: boolean;
 };
 
 export function SessionSwitcherDropdown({
@@ -45,6 +46,7 @@ export function SessionSwitcherDropdown({
   variant = 'default',
   scopeProjectId = null,
   align = 'start',
+  recentOnly = false,
 }: SessionSwitcherDropdownProps): React.ReactElement {
   const isOpen = useUIStore((state) => state.isSessionDropdownOpen);
   const setOpen = useUIStore((state) => state.setSessionDropdownOpen);
@@ -65,6 +67,7 @@ export function SessionSwitcherDropdown({
             onSelect={() => setOpen(false)}
             variant={variant}
             scopeProjectId={scopeProjectId}
+            recentOnly={recentOnly}
           />
         ) : null}
       </DropdownMenuContent>
@@ -76,20 +79,17 @@ type SwitcherContentProps = {
   onSelect: () => void;
   variant: SwitcherVariant;
   scopeProjectId: string | null;
+  recentOnly: boolean;
 };
 
-function SwitcherContent({ onSelect, variant, scopeProjectId }: SwitcherContentProps): React.ReactElement {
+function SwitcherContent({ onSelect, variant, scopeProjectId, recentOnly }: SwitcherContentProps): React.ReactElement {
   const currentSessionId = useSessionUIStore((state) => state.currentSessionId);
   const isNewSessionDraftOpen = useSessionUIStore((state) => state.newSessionDraft.open === true);
-  // Plain recency, same as the mobile switcher: with pins first, a few pinned
-  // sessions (ordered by creation) fill every slot and hide the recent ones.
   const items = useSwitcherItems(true, { scopeProjectId, currentSessionId, maxParents: RECENT_SESSIONS_LIMIT, ignorePins: true });
 
   React.useEffect(() => {
-    // Fresh authoritative snapshot on open: updated stamps re-sort recents
-    // (see raiseSessionOrderingBaselines) while the cached list shows first.
-    void refreshGlobalSessions();
-  }, []);
+    void (recentOnly ? refreshRecentGlobalSessions() : refreshGlobalSessions());
+  }, [recentOnly]);
   const openNewSessionDraft = useSessionUIStore((state) => state.openNewSessionDraft);
   const { t } = useI18n();
 
@@ -155,7 +155,7 @@ function SwitcherContent({ onSelect, variant, scopeProjectId }: SwitcherContentP
           )}
         >
           <Icon name="chat-new" className="h-4 w-4 flex-shrink-0 text-muted-foreground" />
-          <span className="truncate typography-ui-label font-normal leading-tight text-foreground">
+          <span className="oc-truncate typography-ui-label font-normal leading-tight text-foreground">
             {t('sessions.sidebar.header.actions.newSession')}
           </span>
         </BaseMenu.Item>
@@ -304,13 +304,13 @@ function SwitcherRow({ session, depth, variant, secondaryMeta, hasChildren, isEx
               {isExpanded ? <Icon name="arrow-down-s" className="h-3.5 w-3.5" /> : <Icon name="arrow-right-s" className="h-3.5 w-3.5" />}
             </span>
           ) : null}
-          <span dir="auto" className="truncate oc-ui-start-align typography-ui-label font-normal leading-tight text-foreground">
+          <span dir="auto" className="oc-truncate oc-ui-start-align typography-ui-label font-normal leading-tight text-foreground">
             {sessionTitle}
           </span>
         </div>
         {variant === 'default' ? (
           <div
-            className="flex min-w-0 items-center gap-1.5 truncate text-muted-foreground leading-tight"
+            className="flex min-w-0 items-center gap-1.5 oc-truncate text-muted-foreground leading-tight"
             style={{ fontSize: 'calc(var(--text-ui-label) * 0.85)' }}
           >
             {hasChildren ? (
@@ -330,11 +330,11 @@ function SwitcherRow({ session, depth, variant, secondaryMeta, hasChildren, isEx
               </span>
             ) : null}
             <span className="flex-shrink-0">{timeLabel}</span>
-            {projectLabel ? <span className="truncate">{projectLabel}</span> : null}
+            {projectLabel ? <span className="oc-truncate">{projectLabel}</span> : null}
             {branchLabel ? (
               <span className="inline-flex min-w-0 items-center gap-0.5">
                 <Icon name="git-branch" className="h-3 w-3 flex-shrink-0 text-muted-foreground" />
-                <span className="truncate">{branchLabel}</span>
+                <span className="oc-truncate">{branchLabel}</span>
               </span>
             ) : null}
           </div>
@@ -349,7 +349,6 @@ function SwitcherRow({ session, depth, variant, secondaryMeta, hasChildren, isEx
           />
         </span>
       ) : null}
-      {/* Compact rows have no meta line; the time sits on the right, as on mobile. */}
       {variant === 'compact' ? (
         <span className="shrink-0 self-center typography-micro text-muted-foreground tabular-nums">{timeLabel}</span>
       ) : null}

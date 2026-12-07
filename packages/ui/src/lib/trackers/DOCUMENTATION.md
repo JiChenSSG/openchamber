@@ -96,10 +96,16 @@ on the source-control side (`lib/source-control/`).
   the rest open), the status menu's order (triage, backlog, todo, in progress,
   done, canceled, unknown last), and settled (done or canceled: not followed).
 - Capabilities gate what a surface offers: `stateUpdate` the status menu,
-  `children` parent and children, `labels`, `priority`, `filters` the list
-  filters, `projectMapping` the container picker and start-in project,
+  `children` parent and children, `labels`, `priority`, `fields` the provider's
+  own label/value rows on the item, `filters` the list filters,
+  `projectMapping` the container picker and start-in project,
   `multipleAccounts` the account switch, `sessionComments` the session status
-  post. A session started before the tracker list is held waits for it
+  post. A container's optional `kind` (`project` when absent, `board`, `sprint`)
+  and `parent` nest the picker's rows (`containerTree.ts`), while project
+  mapping and `resolveTrackerMappedProjectPath` keep project containers only:
+  an item whose container is a board or sprint starts in the default path,
+  even when it shares a mapped project's key.
+  A session started before the tracker list is held waits for it
   (bounded, dropped on a runtime switch) before that gate is read.
 - Where a tracker is offered depends on sign-in (`sources.ts`):
   `useTrackerSources()` is the served trackers with a connected account, and
@@ -121,6 +127,27 @@ on the source-control side (`lib/source-control/`).
   second sign-in only where `multipleAccounts` is set, `TrackerProjectMapping`
   where `projectMapping` is, `TrackerSessionComments` where `sessionComments`
   is, and browser sign-in only where `authMethods` has `oauth`.
+- Item `id` is the provider's stable id for get and update calls; `identifier`
+  is the case-insensitive human key used for other identities. Related items
+  omit labels because the provider is not asked for them, and fields because
+  they are drawn on the item alone. Progress counts only the first few
+  children; `more` marks additional children. The children list
+  preserves provider order and contains only the first page, with
+  `childrenMore` marking additional pages.
+- Extension connect information belongs to the Settings card. Its `instance`
+  is null until a user-selected server is connected, and token and OAuth-client
+  inputs supply an instance only before the tracker has a server. Token inputs
+  carry a username for Basic auth. Built-in trackers omit connect information.
+- Every API call names its tracker, and unsupported capability actions reject.
+  `providers()` rejects on failure so an unavailable server cannot erase the
+  registry as an authoritative empty list. Session comments remain off until
+  the user opts in; the server decides whether the origin is public and a post
+  is enabled, and posting failure does not change the UI's session state.
+- List surfaces remain `ready` while the first auth status read is pending so
+  they do not flash a sign-in prompt. A checked disconnected tracker reads as
+  `disconnected`, and a missing tracker or API reads as `unsupported`. A failed
+  first registry read ends the sources-pending wait because there is no held
+  list to wait for; a failed auth read preserves an existing signed-in tab.
 
 ## Decisions
 
@@ -153,3 +180,39 @@ that asked to connect. A server ships trackers whether or not anyone uses
 them, so people who never use Linear saw a Linear tab and menu row that led
 only to a sign-in prompt. Connecting is a Settings task; the working surfaces
 show what the person can already read.
+
+### Why compiled patterns have a larger limit than templates
+
+The descriptor accepts regex sources up to 2,048 characters even though the
+server's link templates are limited to 256 characters. Anchors, escaping and
+bounded placeholders expand a template during compilation, so applying the
+template limit to its compiled pattern would reject valid links.
+
+### Why concurrent refreshes schedule a shared follow-up read
+
+A refresh requested during an in-flight read waits for a shared additional
+read because the server may answer the first read before the later caller's
+change takes effect. A runtime switch or an authoritative absence of the API
+invalidates outstanding reads so an old answer cannot replace the current list.
+
+### Why tracker nouns use complete translated sentences
+
+Tracker-specific nouns such as team and workspace use complete translation
+keys because interpolating those nouns breaks case and gender in German,
+Polish, Ukrainian and French. Sentences that only name the tracker use the
+generic `{provider}` keys.
+
+### Why desktop session links use the local HTTP origin
+
+The packaged desktop UI uses `openchamber-ui://`, which a browser opening a
+tracker comment cannot load. Session posts supply the local server's HTTP
+origin, and the server posts only when that origin is reachable publicly.
+
+### Why a container's parent is a bounded ref and not a recursive container
+
+A container says where it sits with `parent: { id, key, name }`: one level, with
+no parent of its own and no project path. A recursive container would let a
+provider describe a tree deeper than the board ever nests, and would make the
+mapping and start-in filters depend on walking it. The flat ref is enough for
+the scope menu, and `containerTree.ts` still handles the missing parents,
+cycles and duplicates a provider may send.

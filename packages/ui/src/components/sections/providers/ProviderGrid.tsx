@@ -1,10 +1,10 @@
 import React from 'react';
-import type { IntegrationInfo } from '@opencode/client';
+import type { IntegrationCatalog } from '@/lib/opencode/integration-catalog';
 import { SettingsPageLayout } from '@/components/sections/shared/SettingsPageLayout';
 import { SettingsProjectSelector } from '@/components/sections/shared/SettingsProjectSelector';
 import { ProviderLogo } from '@/components/ui/ProviderLogo';
 import { Icon } from '@/components/icon/Icon';
-import { useI18n } from '@/lib/i18n';
+import { useI18n, type I18nKey } from '@/lib/i18n';
 import { runtimeFetch } from '@/lib/runtime-fetch';
 import { rankByQuery } from '@/lib/search/fuzzySearch';
 import type { Model, Provider } from '@/lib/opencode/model';
@@ -17,57 +17,23 @@ import {
   SettingsCardToolbar,
   type SettingsCardTone,
 } from '@/components/sections/shared/SettingsCards';
-import { findIntegrationForProvider, getProviderCardStatus, readProviderApiKeySetting, usesMachineCredentials, type ProviderCardStatus } from './providerAuth';
+import { getProviderCardStatus, readProviderApiKeySetting, usesMachineCredentials, type ProviderCardStatus } from './providerAuth';
 import { SETTINGS_CALLOUT_TITLE_CLASS, SettingsSection } from '@/components/sections/shared/SettingsSection';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { useEnterpriseMode, useEnterprisePolicyStore } from '@/stores/useEnterprisePolicyStore';
 import { useRoutingStore } from '@/stores/useRoutingStore';
-import { opencodeClient } from '@/lib/opencode/client';
 import { openExternalUrl } from '@/lib/url';
 import { SettingsInlineLink } from '@/components/sections/classification/JevAccessNote';
+import { listBlockedProviders, useProviderPolicyConfig, type DisabledProviderList } from './providerPolicy';
 
 const PROVIDER_POLICIES_DOCS_URL = 'https://opencode.ai/v2/docs/policies/';
 
-/** Whether the OpenCode config denies any provider; null while unknown or when the read failed. */
-const useConfigDeniesAnyProvider = (directory: string | null): boolean | null => {
-  const [restricted, setRestricted] = React.useState<boolean | null>(null);
-  React.useEffect(() => {
-    let cancelled = false;
-    setRestricted(null);
-    opencodeClient.configDeniesAnyProvider(directory)
-      .then((value) => { if (!cancelled) setRestricted(value); })
-      .catch((error) => {
-        // Unknown is not "no policy": stay quiet, but leave a trace.
-        console.warn('[providers] could not read OpenCode provider policies:', error instanceof Error ? error.message : String(error));
-        if (!cancelled) setRestricted(null);
-      });
-    return () => { cancelled = true; };
-  }, [directory]);
-  return restricted;
-};
-
-/**
- * Enterprise mode keeps OpenChamber from adding providers, but which ones
- * OpenCode may use is its own `provider.use` policy. The config files are
- * readable; rules from a connected OpenCode Console workspace are not (OpenCode
- * keeps them in memory), and they arrive only through its `opencode`
- * integration. So: no policy and no Console is a certain gap and a warning;
- * no policy with Console connected is a maybe and an info line. Nothing extra
- * is said while either answer is unknown.
- */
-const EnterpriseProvidersNotice: React.FC<{ directory: string | null; integrations: readonly IntegrationInfo[] | null }> = ({ directory, integrations }) => {
+const EnterpriseProvidersNotice: React.FC<{ restricted: boolean | null }> = ({ restricted }) => {
   const { t } = useI18n();
-  const restricted = useConfigDeniesAnyProvider(directory);
   const organization = useEnterprisePolicyStore((state) => state.organization);
   const policyUnreadable = useEnterprisePolicyStore((state) => state.policyError !== null);
-  const consoleConnected = integrations === null
-    ? null
-    : (findIntegrationForProvider(integrations, 'opencode')?.connections?.length ?? 0) > 0;
-  const gap = restricted !== false || consoleConnected === null
-    ? null
-    : consoleConnected ? 'console' : 'open';
-  const warning = gap === 'open';
+  const warning = restricted === false;
   const policyLink = (
     <SettingsInlineLink onClick={() => { void openExternalUrl(PROVIDER_POLICIES_DOCS_URL); }}>
       {t('settings.providers.enterprisePolicyLink')}
@@ -96,14 +62,9 @@ const EnterpriseProvidersNotice: React.FC<{ directory: string | null; integratio
           <p className="typography-meta text-foreground">{t('settings.providers.enterprisePolicyUnreadable')}</p>
         ) : null}
         <p className="typography-meta text-muted-foreground">{t('settings.providers.enterpriseMode')}</p>
-        {gap === 'open' ? (
+        {warning ? (
           <p className="typography-meta text-foreground">
             {t('settings.providers.enterprisePolicyMissing')}{' '}{policyLink}
-          </p>
-        ) : null}
-        {gap === 'console' ? (
-          <p className="typography-meta text-muted-foreground">
-            {t('settings.providers.enterprisePolicyConsole')}{' '}{policyLink}
           </p>
         ) : null}
       </div>
@@ -111,16 +72,10 @@ const EnterpriseProvidersNotice: React.FC<{ directory: string | null; integratio
   );
 };
 
-/**
- * Classification providers answer OpenChamber's own Jev decisions (safety
- * net, Auto), not OpenCode, so they get one card of their own that opens a
- * dedicated page. Absent where there is no OpenChamber server (VS Code).
- */
 const ClassificationCard: React.FC<{ onOpen: () => void }> = ({ onOpen }) => {
   const { t } = useI18n();
   const available = useRoutingStore((state) => state.available);
   const jevAvailable = useRoutingStore((state) => state.jevAvailable);
-  // Off is a choice, not a problem to fix, so it gets no warning.
   const off = useRoutingStore((state) => state.classifier?.selected === 'off');
   if (!available) return null;
   return (
@@ -143,25 +98,24 @@ const ClassificationCard: React.FC<{ onOpen: () => void }> = ({ onOpen }) => {
 
 type GridProvider = Provider & { models: Model[] };
 
+const BILLING_KEY_BY_PROVIDER = new Map<string, I18nKey>([
+  ['opencode', 'settings.providers.card.billing.payPerUse'],
+  ['opencode-go', 'settings.providers.card.billing.subscription'],
+]);
+
 interface ProviderGridProps {
   providers: readonly GridProvider[];
-  /** Null while the integration list is loading; cards then show no status. */
-  integrations: readonly IntegrationInfo[] | null;
+  catalog: IntegrationCatalog | null;
   directory: string | null;
+  runtimeKey: string;
+  reloadRevision: number;
   onSelect: (providerId: string) => void;
   onConnect: () => void;
   onOpenClassification: () => void;
-  /** Providers turned off in the user's config; null where the runtime cannot tell. */
-  disabledProviders?: readonly string[] | null;
+  disabledProviders: DisabledProviderList;
   onEnableProvider?: (providerId: string) => void;
 }
 
-/**
- * Providers configured in the selected project's own config. Everything else
- * comes from the user's config, credentials or the environment. Read through
- * the OpenChamber-only source endpoint, because the SDK does not expose which
- * config file defined a provider.
- */
 const useProjectProviderIds = (providers: readonly GridProvider[], directory: string | null): ReadonlySet<string> => {
   const [projectIds, setProjectIds] = React.useState<ReadonlySet<string>>(() => new Set());
 
@@ -179,7 +133,6 @@ const useProjectProviderIds = (providers: readonly GridProvider[], directory: st
         const sources = payload?.sources ?? payload?.data?.sources;
         return sources?.project?.exists === true ? provider.id : null;
       } catch {
-        // A provider whose source cannot be read just loses its Project chip.
         return null;
       }
     })).then((ids) => {
@@ -212,18 +165,20 @@ const StatusPill: React.FC<{ status: ProviderCardStatus }> = ({ status }) => {
   return <SettingsCardPill tone={tone}>{label}</SettingsCardPill>;
 };
 
-/** Browse view of the Providers page: one card per provider OpenCode reports. */
-export const ProviderGrid: React.FC<ProviderGridProps> = ({ providers, integrations, directory, onSelect, onConnect, onOpenClassification, disabledProviders, onEnableProvider }) => {
+export const ProviderGrid: React.FC<ProviderGridProps> = ({ providers, catalog, directory, runtimeKey, reloadRevision, onSelect, onConnect, onOpenClassification, disabledProviders, onEnableProvider }) => {
   const { t } = useI18n();
   const [query, setQuery] = React.useState('');
+  const integrations = catalog?.integrations ?? null;
+  const policyConfig = useProviderPolicyConfig(directory, runtimeKey, reloadRevision);
+  const blocked = React.useMemo(() => listBlockedProviders(policyConfig, catalog, providers, disabledProviders),
+    [policyConfig, catalog, providers, disabledProviders]);
   const projectIds = useProjectProviderIds(providers, directory);
-  // Alphabetical by name, so a card is found by scanning rather than in the
-  // order the providers happened to be configured.
   const alphabetical = React.useMemo(() => [...providers].sort((a, b) =>
     (a.name || a.id).localeCompare(b.name || b.id, undefined, { sensitivity: 'base' })), [providers]);
   const filtered = rankByQuery(alphabetical, query, (provider) => [provider.name || provider.id, provider.id]);
+  const filteredBlocked = rankByQuery(blocked, query, (provider) => [provider.name, provider.id]);
+  const hasProviders = providers.length > 0 || blocked.length > 0;
   const hasQuery = query.trim().length > 0;
-  // The server refuses new providers and keys; this only keeps the way in hidden.
   const locked = useEnterpriseMode();
 
   return (
@@ -232,20 +187,49 @@ export const ProviderGrid: React.FC<ProviderGridProps> = ({ providers, integrati
       namedBySidebar
       className="[&>section:first-of-type]:pt-8"
     >
-      {locked ? <EnterpriseProvidersNotice directory={directory} integrations={integrations} /> : null}
+      {locked ? (
+        <EnterpriseProvidersNotice
+          restricted={policyConfig?.policies.some((policy) => policy.effect === 'deny') ?? null}
+        />
+      ) : null}
       <SettingsCardToolbar
-        search={providers.length > 0 ? { value: query, onChange: setQuery, placeholder: t('settings.providers.grid.searchPlaceholder') } : null}
+        search={hasProviders ? { value: query, onChange: setQuery, placeholder: t('settings.providers.grid.searchPlaceholder') } : null}
         actions={<SettingsProjectSelector className="min-w-0 w-56" />}
       />
 
-      {providers.length === 0 ? (
+      {!hasProviders ? (
         <p className="py-6 typography-meta text-muted-foreground">{t('settings.providers.grid.empty')}</p>
-      ) : filtered.length === 0 ? (
+      ) : filtered.length === 0 && filteredBlocked.length === 0 ? (
         <p className="py-6 typography-meta text-muted-foreground">{t('settings.providers.grid.noMatches', { query: query.trim() })}</p>
       ) : null}
 
+      {filteredBlocked.length > 0 ? (
+        <SettingsSection title={t('settings.providers.blocked.title')} className="pb-6" contentClassName="space-y-3">
+          <ul className="space-y-3">
+            {filteredBlocked.map(({ id, name, policy }) => (
+              <li key={id} className="space-y-1 [overflow-wrap:anywhere]">
+                <div className="flex flex-wrap items-center gap-x-2">
+                  <bdi className="typography-ui-label font-medium text-foreground">{name}</bdi>
+                  {name !== id ? <code dir="ltr" className="typography-meta text-muted-foreground">{id}</code> : null}
+                </div>
+                <p className="typography-meta text-muted-foreground">
+                  {policy.path ? <bdi dir="ltr">{policy.path}</bdi> : t('settings.providers.blocked.sourceUnavailable')}
+                </p>
+                <p className="typography-meta text-muted-foreground">
+                  <code dir="ltr">{`provider.use ${JSON.stringify(policy.resource)} → ${policy.effect}`}</code>
+                </p>
+              </li>
+            ))}
+          </ul>
+          <div className="typography-meta">
+            <SettingsInlineLink onClick={() => { void openExternalUrl(PROVIDER_POLICIES_DOCS_URL); }}>
+              {t('settings.providers.blocked.docs')}
+            </SettingsInlineLink>
+          </div>
+        </SettingsSection>
+      ) : null}
+
       <div className={SETTINGS_CARD_GRID_CLASS}>
-        {/* The one way in to connecting a provider, so it leads the grid. */}
         {hasQuery || locked ? null : (
           <SettingsAddCard
             label={t('settings.providers.grid.connect')}
@@ -262,11 +246,13 @@ export const ProviderGrid: React.FC<ProviderGridProps> = ({ providers, integrati
             machineCredentials: usesMachineCredentials(provider),
             noModels: provider.models.length === 0,
           });
+          const billingKey = BILLING_KEY_BY_PROVIDER.get(provider.id);
           return (
             <SettingsCard
               key={provider.id}
               icon={<ProviderLogo providerId={provider.id} className="size-5" />}
               title={provider.name || provider.id}
+              description={billingKey ? t(billingKey) : undefined}
               badges={status ? <StatusPill status={status} /> : null}
               footer={(
                 <>
@@ -283,11 +269,10 @@ export const ProviderGrid: React.FC<ProviderGridProps> = ({ providers, integrati
         })}
       </div>
 
-      {/* OpenCode drops a disabled provider from its list, so this is the only way back. */}
-      {disabledProviders && disabledProviders.length > 0 && onEnableProvider ? (
+      {disabledProviders.ids.length > 0 && onEnableProvider ? (
         <SettingsSection title={t('settings.providers.disabled.title')} info={t('settings.providers.disabled.info')}>
           <div className="space-y-1">
-            {disabledProviders.map((providerId) => (
+            {disabledProviders.ids.map((providerId) => (
               <div key={providerId} className="flex items-center gap-2 py-1">
                 <ProviderLogo providerId={providerId} className="size-4 shrink-0 opacity-60" />
                 <span className="min-w-0 flex-1 truncate typography-ui-label text-muted-foreground">{providerId}</span>

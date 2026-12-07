@@ -23,7 +23,6 @@ export const SnippetsSidebar: React.FC<SnippetsSidebarProps> = ({ onItemSelect }
   const [confirmDeleteSnippet, setConfirmDeleteSnippet] = React.useState<Snippet | null>(null);
   const [openMenuName, setOpenMenuName] = React.useState<string | null>(null);
   const [rightClickMenuName, setRightClickMenuName] = React.useState<string | null>(null);
-  // A switch that would drop unsaved edits waits here for the user's answer.
   const [pendingSwitch, setPendingSwitch] = React.useState<(() => void) | null>(null);
   const { selectedSnippetName, snippets, hasUnsavedChanges, setSelectedSnippet, setSnippetDraft, deleteSnippet, loadSnippets } = useSnippetsStore(useShallow((s) => ({
     selectedSnippetName: s.selectedSnippetName,
@@ -100,7 +99,6 @@ export const SnippetsSidebar: React.FC<SnippetsSidebarProps> = ({ onItemSelect }
       <ScrollableOverlay outerClassName="flex-1 min-h-0" className="space-y-3 px-3 py-2">
         {groups.map((group) => (
           <div key={group.scope} className="space-y-1">
-            {/* A lone group keeps its label too: it says where its snippets live. */}
             <div className="oc-group-label px-1.5 pt-1 typography-micro">
               {group.scope === 'project' ? t('settings.common.scope.project') : t('settings.common.scope.global')}
             </div>
@@ -109,7 +107,7 @@ export const SnippetsSidebar: React.FC<SnippetsSidebarProps> = ({ onItemSelect }
                 <ContextMenuTrigger render={<div className={cn('group relative flex items-center rounded-md px-1.5 py-1 transition-all duration-200 select-none', selectedSnippetName === snippet.name ? 'bg-interactive-selection' : 'hover:bg-interactive-hover')} onContextMenu={(event) => { event.preventDefault(); setRightClickMenuName(snippet.name); }} />}>
                 <button onClick={() => handleSelect(snippet.name)} className="flex min-w-0 flex-1 flex-col gap-0 rounded-sm text-start focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                   <span className="typography-ui-label font-normal truncate text-foreground">#{snippet.name}</span>
-                  <div className="typography-micro text-muted-foreground truncate leading-tight">
+                  <div className="typography-micro text-muted-foreground oc-truncate leading-tight">
                     {snippet.description || snippet.content.replace(/\s+/g, ' ').substring(0, 80)}
                   </div>
                 </button>

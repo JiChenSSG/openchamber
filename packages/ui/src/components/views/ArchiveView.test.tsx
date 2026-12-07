@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, spyOn, test } from 'bun:test';
+import { afterAll, afterEach, beforeEach, expect, jest, spyOn, test } from 'bun:test';
 import React, { act } from 'react';
 import type { Root } from 'react-dom/client';
 import { Window } from 'happy-dom';
@@ -20,7 +20,7 @@ const PROJECT = { id: createProjectIdFromPath('/workspace'), path: '/workspace' 
 let spaceArchives: SpaceArchive[] = [];
 // A settings save made while the stores load lands on a real timer, possibly mid-test. Its reply must
 // carry the projects the test registered, as a real server's would, or it replaces them with the fixture's.
-let registeredSettings = (): DesktopSettings => ({ projects: [PROJECT] });
+let registeredSettings = (): DesktopSettings => ({ projects: [PROJECT], messageSearchEnabled: true });
 let messageSearchRequests: URL[] = [];
 let messageSearchResponse: ((url: URL) => object) | null = null;
 let expandedRequests: URL[] = [];
@@ -56,7 +56,7 @@ const { I18nProvider } = await import('@/lib/i18n');
 const { useUIStore } = await import('@/stores/useUIStore');
 const { useGlobalSessionsStore } = await import('@/stores/useGlobalSessionsStore');
 const { useProjectsStore } = await import('@/stores/useProjectsStore');
-registeredSettings = () => ({ projects: useProjectsStore.getState().projects });
+registeredSettings = () => ({ projects: useProjectsStore.getState().projects, messageSearchEnabled: true });
 const { useGlobalSyncStore } = await import('@/sync/global-sync-store');
 const { ArchiveSessionsView, ArchiveView } = await import('./ArchiveView');
 const { refreshSpaceArchives, useSpaceArchivesStore } = await import('@/lib/spaces/space-archives');
@@ -268,17 +268,21 @@ test('archive rows hide unregistered destinations while preserving raw archived 
 
 test('a session of a worktree that is gone is listed, one in an existing folder of the same OpenCode project is not', async () => {
   const syncProjects = useGlobalSyncStore.getState().projects;
+  jest.useFakeTimers();
+  testRestorers.push(() => {
+    jest.useRealTimers();
+    useGlobalSyncStore.setState({ projects: syncProjects });
+  });
   useGlobalSyncStore.setState({ projects: [{ id: 'project', worktree: '/workspace', time: { created: 1, updated: 1 }, sandboxes: [] }] });
   useGlobalSessionsStore.setState({ archivedSessions: [
     { ...session('gone-worktree', 'Gone worktree'), directory: '/gone/worktree' },
     { ...session('untrusted-clone', 'Untrusted clone'), directory: '/untrusted/clone' },
   ] });
   await act(async () => root.render(<I18nProvider><ArchiveView /></I18nProvider>));
-  // Directory probes share one request after a short window.
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+  // The client's DIRECTORY_AVAILABILITY_BATCH_WINDOW_MS batches both directory probes.
+  await act(async () => { jest.advanceTimersByTime(15); });
   expect(document.body.textContent).toContain('Gone worktree');
   expect(document.body.textContent).not.toContain('Untrusted clone');
-  useGlobalSyncStore.setState({ projects: syncProjects });
 });
 
 test('the chats of a deleted space are grouped under its name and cannot be restored', async () => {
@@ -361,6 +365,7 @@ test('every open starts with an empty search', async () => {
 });
 
 test('a subsession archived while its parent stays active is listed under the parent\'s title', async () => {
+  let commits = 0;
   const boss = session('ses_boss', 'Boss', 0);
   const archivedParent = session('ses_old', 'Old run', 5);
   const sub = (id: string, title: string, parentID: string, archived: number): Session => ({ ...session(id, title, archived), parentID });
@@ -375,7 +380,7 @@ test('a subsession archived while its parent stays active is listed under the pa
     ],
     'ready',
   );
-  await act(async () => root.render(<I18nProvider><ArchiveView /></I18nProvider>));
+  await act(async () => root.render(<React.Profiler id="archive" onRender={() => { commits += 1; }}><I18nProvider><ArchiveView /></I18nProvider></React.Profiler>));
   // The search sits in a column of the same width, so match the list itself.
   const list = document.querySelector('.max-w-3xl.space-y-0\\.5');
   if (!list) throw new Error('Archive list missing');
@@ -387,6 +392,15 @@ test('a subsession archived while its parent stays active is listed under the pa
   expect(lines).toEqual(['Old run', '# Boss', 'Fix capture', 'Review fix', 'Plain chat']);
   expect(document.querySelector('[aria-label="Restore Fix capture"]')).not.toBeNull();
   expect(document.querySelector('[aria-label="Restore Old child"]')).toBeNull();
+  const before = commits;
+  await act(async () => {
+    for (let i = 0; i < 100; i++) useGlobalSessionsStore.getState().noteDeferredSessionUpdate(boss.id);
+  });
+  expect(commits).toBe(before);
+  await act(async () => useGlobalSessionsStore.getState().upsertSession({ ...boss, title: 'Renamed boss' }));
+  expect(list.textContent).toContain('Renamed boss');
+  await act(async () => useGlobalSessionsStore.getState().upsertSession({ ...boss, time: { ...boss.time, archived: 6 } }));
+  expect(document.querySelector('[aria-label="Restore Fix capture"]')).toBeNull();
 });
 
 test('an empty archive is not reported before the session list has loaded, or after it failed to load', async () => {
@@ -463,7 +477,7 @@ const expandedHit = (id: string) => ({
 });
 
 async function renderSearch(layout: 'page' | 'mobile' = 'page', onLeave: () => void = () => undefined) {
-  useUIStore.setState({ messageSearchEnabled: true, messageSearchReasoningEnabled: false, showReasoningTraces: true });
+  useUIStore.setState({ messageSearchEnabled: true, showReasoningTraces: true });
   useGlobalSessionsStore.setState({ archivedSessions: [session('ses_content', 'Ordinary title')], activeSessions: [], status: 'ready' });
   await act(async () => root.render(<I18nProvider><ArchiveSessionsView layout={layout} onLeave={onLeave} /></I18nProvider>));
 }
@@ -501,8 +515,7 @@ test('excerpt and expanded message activation focus their message and leave with
   testRestorers.push(() => { open.mockRestore(); restore.mockRestore(); });
   let left = 0;
   messageSearchResponse = () => contentPage(['ses_content']);
-  expandedResponse = () => Response.json({ status: 'ok', hits: [{ ...expandedHit('msg_expanded'), role: 'reasoning' }], next: null, index: searchIndex });
-  const { isReasoningRevealTarget } = await import('@/components/chat/search/reasoningReveal');
+  expandedResponse = () => Response.json({ status: 'ok', hits: [expandedHit('msg_expanded')], next: null, index: searchIndex });
   await renderSearch('page', () => { left += 1; });
   await typeSearch('needle');
   await advance(250);
@@ -512,8 +525,6 @@ test('excerpt and expanded message activation focus their message and leave with
   await clickSearch('[data-conversation-more-matches]');
   await clickSearch('[data-archive-other-matches] button');
   expect(open.mock.calls.at(-1)).toEqual(['ses_content', 'msg_expanded']);
-  // A reasoning hit asks its collapsed turn and reasoning block to open.
-  expect(isReasoningRevealTarget('msg_expanded')).toBe(true);
   expect(left).toBe(2);
   expect(restore).not.toHaveBeenCalled();
 });
@@ -531,7 +542,6 @@ test('expanded archive matches keep the picked author, highlight snippets and fe
   await clickSearch('[data-conversation-more-matches]');
   expect(expandedRequests[0]?.searchParams.get('session')).toBe('ses_content');
   expect(expandedRequests[0]?.searchParams.get('role')).toBe('user');
-  expect(expandedRequests[0]?.searchParams.get('reasoning')).toBe('0');
   expect(expandedRequests[0]?.searchParams.get('lifecycle')).toBe('archived');
   expect(document.querySelector('[data-archive-other-matches] mark')?.textContent).toBe('needle');
   expect(/[\uE000\uE001]/.test(document.querySelector('[data-archive-other-matches]')?.textContent ?? '')).toBe(false);

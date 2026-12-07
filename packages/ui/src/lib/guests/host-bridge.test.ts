@@ -22,12 +22,15 @@ const toast: GuestMessage = {
 type BridgeEffects = Parameters<typeof answerGuestMessage>[1];
 const effects = (overrides: Partial<BridgeEffects> = {}): BridgeEffects => ({
   workspaceRead: overrides.workspaceRead ?? (() => ({ kind: 'projects', state: 'ready', projects: [] })),
+  getProjectIcon: overrides.getProjectIcon ?? (async () => ({ kind: 'symbol', symbol: 'folder', color: null })),
   workspaceSubscribe: overrides.workspaceSubscribe ?? (() => {}),
   workspaceUnsubscribe: overrides.workspaceUnsubscribe ?? (() => {}),
   shellsSubscribe: overrides.shellsSubscribe ?? (() => {}),
   shellsUnsubscribe: overrides.shellsUnsubscribe ?? (() => {}),
   shellOutput: overrides.shellOutput ?? (async () => ({ output: '', cursor: 0, skipped: false })),
   shellStop: overrides.shellStop ?? (async () => ({ stopped: true })),
+  microphoneOpen: overrides.microphoneOpen ?? (async () => {}),
+  microphoneClose: overrides.microphoneClose ?? (() => {}),
   storage: overrides.storage ?? (async () => ({ storage: true, op: 'keys', keys: [] })),
   setStatusControls: overrides.setStatusControls ?? (() => {}),
   openSession: overrides.openSession ?? (() => {}),
@@ -39,7 +42,8 @@ const effects = (overrides: Partial<BridgeEffects> = {}): BridgeEffects => ({
   attach: overrides.attach ?? (() => {}),
   startSession: overrides.startSession ?? (async () => ({ sessionId: 'ses-1', sent: 'skipped' })),
   prompt: overrides.prompt ?? (async () => ({ ok: true, result: { sent: 'skipped' } })),
-  sessionLink: overrides.sessionLink ?? (async () => ({ ok: true })),
+  sessionLink: overrides.sessionLink ?? (async () => {}),
+  sessionUnlink: overrides.sessionUnlink ?? (async () => {}),
   close: overrides.close ?? (() => {}),
   oauthStart: overrides.oauthStart ?? (async () => true),
   oauthDisconnect: overrides.oauthDisconnect ?? (async () => true),
@@ -52,6 +56,7 @@ const effects = (overrides: Partial<BridgeEffects> = {}): BridgeEffects => ({
   resize: overrides.resize ?? (() => {}),
   answerBlock: overrides.answerBlock ?? (async () => {}),
   openCommit: overrides.openCommit ?? (async () => ({ ok: true })),
+  openWalkthrough: overrides.openWalkthrough ?? (async () => ({ ok: true })),
   resolveResult: overrides.resolveResult ?? (() => {}),
   openPopover: overrides.openPopover ?? (() => {}),
   closePopover: overrides.closePopover ?? (() => {}),
@@ -59,6 +64,23 @@ const effects = (overrides: Partial<BridgeEffects> = {}): BridgeEffects => ({
 });
 
 describe('answerGuestMessage', () => {
+  test('returns the project icon the host resolved and reports a refusal', async () => {
+    const message: GuestMessage = {
+      channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'project-icon', id: 'icon-1', payload: { projectId: 'proj-1' },
+    };
+    const icon = await answerGuestMessage(message, effects({
+      getProjectIcon: async (projectId) => ({ kind: 'symbol', symbol: projectId === 'proj-1' ? 'code' : 'folder', color: '#123456' }),
+    }));
+    expect(icon).toMatchObject({
+      type: 'result', id: 'icon-1', ok: true,
+      payload: { kind: 'symbol', symbol: 'code', color: '#123456' },
+    });
+
+    const refused = await answerGuestMessage(message, effects({
+      getProjectIcon: async () => { throw new HostRequestError('NOT_FOUND', 'No such project.'); },
+    }));
+    expect(refused).toMatchObject({ type: 'result', id: 'icon-1', ok: false, code: 'NOT_FOUND', error: 'No such project.' });
+  });
   test('publishes status controls through the frame owner and reports unsupported owners', async () => {
     const controls: GuestStatusControl[] = [{ kind: 'button', id: 'refresh', label: 'Refresh' }];
     const seen: GuestStatusControl[][] = [];
@@ -132,6 +154,16 @@ describe('answerGuestMessage', () => {
       payload: { surfaceId: 'git' },
     }, effects({ openSurface: () => ({ ok: false, code: 'NO_DIRECTORY', message: 'No chat or project is open.' }) }));
     expect(reply).toMatchObject({ type: 'result', id: 'oc-3b', ok: false, code: 'NO_DIRECTORY' });
+  });
+
+  test('a walkthrough request reaches the pane with its base and answers with its outcome', async () => {
+    const message: GuestMessage = { channel: OPENCHAMBER_SDK_CHANNEL, v: 1, type: 'open-walkthrough', id: 'wt-1', payload: { base: 'main' } };
+    const seen: string[] = [];
+    expect(await answerGuestMessage(message, effects({ openWalkthrough: async (base) => { seen.push(base); return { ok: true }; } })))
+      .toMatchObject({ type: 'result', id: 'wt-1', ok: true });
+    expect(seen).toEqual(['main']);
+    expect(await answerGuestMessage(message, effects({ openWalkthrough: async () => ({ ok: false, code: 'NOT_FOUND', message: 'No such base.' }) })))
+      .toMatchObject({ type: 'result', id: 'wt-1', ok: false, code: 'NOT_FOUND', error: 'No such base.' });
   });
 
   test('a block answer reaches the block, and a refusal tells the frame why', async () => {
@@ -357,7 +389,6 @@ describe('answerGuestMessage', () => {
     }, effects({
       sessionLink: async (issue) => {
         seen.push(issue.id);
-        return { ok: true };
       },
     }));
     expect(seen).toEqual(['!12']);
@@ -375,7 +406,7 @@ describe('answerGuestMessage', () => {
         url: 'https://gitlab.com/acme/app/-/merge_requests/12',
       },
     }, effects({
-      sessionLink: async () => ({ ok: false, code: 'NO_SESSION', message: 'No open session.' }),
+      sessionLink: async () => { throw new HostRequestError('NO_SESSION', 'No open session.'); },
     }));
     expect(missing).toEqual({
       channel: OPENCHAMBER_SDK_CHANNEL,

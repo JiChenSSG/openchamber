@@ -13,6 +13,7 @@ import { runBackgroundNetworkTask } from '@/lib/background-network';
 import { subscribeOpenchamberEvents } from '@/lib/openchamberEvents';
 import { resolveProjectContextId, type ProjectRef } from '@/lib/projectContextApi';
 import { EMPTY_SIDEBAR_LIVE_FACTS, type SidebarLiveFacts } from './workFacts';
+import { localDayStart } from '../timelineDates';
 
 const EMPTY_IDS: ReadonlySet<string> = new Set();
 type BlockingMap = ReturnType<typeof useGlobalBlockingRequestsStore.getState>['bySession'];
@@ -22,7 +23,6 @@ const EMPTY_PR_WATCHES: PrWatchMap = new Map();
 type ExtensionWaitMap = ReturnType<typeof useExtensionWaitsStore.getState>['bySession'];
 const EMPTY_EXTENSION_WAITS: ExtensionWaitMap = new Map();
 
-/** The ids of top-level sessions whose last turn is unread and of those whose last turn failed, as one comparable key. */
 const selectTurnOutcomeKey = (state: ReturnType<typeof useGlobalSessionsStore.getState>): string => {
   const unread: string[] = [];
   const failed: string[] = [];
@@ -34,17 +34,7 @@ const selectTurnOutcomeKey = (state: ReturnType<typeof useGlobalSessionsStore.ge
   return `${unread.sort().join(',')}|${failed.sort().join(',')}`;
 };
 
-/**
- * The live state the user's sections filter on, subscribed only while a shown
- * section asks for it: membership in those sections changes on every turn,
- * and nothing else in the list needs to rebuild for it.
- *
- * OpenCode stamps a turn's end on the record even when the session only idles
- * on background work, so a session whose turn is still open counts as running
- * and not as unread, as its row reads.
- */
 export const useSidebarLiveFacts = (enabled: boolean): SidebarLiveFacts => {
-  // Membership of these sets changes only when a turn or its background work starts or ends.
   const activeIds = useGlobalSessionStatusStore((state) => (enabled ? state.activeSessionIds : EMPTY_IDS));
   const workflowIds = useWorkflowActivityStore((state) => (enabled ? state.runningSessionIds : EMPTY_IDS));
   const shellIds = useBackgroundShellsStore((state) => (enabled ? state.sessionIds : EMPTY_IDS));
@@ -68,42 +58,33 @@ export const useSidebarLiveFacts = (enabled: boolean): SidebarLiveFacts => {
   }, [activeIds, blocking, enabled, extensionWaits, imageIds, outcomeKey, prWatches, shellIds, workflowIds]);
 };
 
-/** The start of the local hour: a local midnight is always one, whatever the time zone's offset. */
-const localHourStart = (): number => {
-  const date = new Date();
+type SidebarClock = { hourStart: number; dayStart: number };
+
+export const readSidebarClock = (current: SidebarClock | null, nowMs = Date.now()): SidebarClock => {
+  const date = new Date(nowMs);
   date.setMinutes(0, 0, 0);
-  return date.getTime();
+  const next = { hourStart: date.getTime(), dayStart: localDayStart(nowMs) };
+  return current && current.hourStart === next.hourStart && current.dayStart === next.dayStart ? current : next;
 };
 
-/**
- * The time the user's sections compare activity against, moved on by the
- * hour while a shown section filters by activity: "Today" turns over at
- * midnight and "Idle 3+ days" ages without any other change to the list.
- * The list rebuilds once an hour, never on every minute.
- */
-export const useSidebarSectionsNow = (active: boolean): number => {
-  const [hourStart, setHourStart] = React.useState(localHourStart);
+export const useSidebarClocks = (visible: boolean, timeGrouping: boolean, activityFilters: boolean) => {
+  const active = visible && (timeGrouping || activityFilters);
+  const [clock, setClock] = React.useState(() => readSidebarClock(null));
   React.useEffect(() => {
     if (!active) return;
-    const check = (): void => {
-      const next = localHourStart();
-      setHourStart((current) => (current === next ? current : next));
-    };
+    const check = (): void => setClock((current) => readSidebarClock(current));
     check();
     const timer = window.setInterval(check, 60_000);
     return () => window.clearInterval(timer);
   }, [active]);
-  return hourStart;
+  return {
+    activityFilterNow: activityFilters ? clock.hourStart : 0,
+    timelineTodayStart: timeGrouping ? clock.dayStart : 0,
+  };
 };
 
 const EMPTY_PLAN_SESSIONS: ReadonlySet<string> = new Set();
 
-/**
- * The sessions a project plan was sent to. Plans live with each project's
- * knowledge, so `projects` are only those a shown section asks plans of:
- * each is read once through the background gate, and again when the server
- * says its knowledge changed. A project whose knowledge failed to load lists none.
- */
 export const useSidebarPlanSessions = (projects: readonly ProjectRef[]): ReadonlySet<string> => {
   const enabled = projects.length > 0;
   const entries = useProjectContextStore((state) => (enabled ? state.entries : null));
